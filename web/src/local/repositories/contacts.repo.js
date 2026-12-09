@@ -164,8 +164,18 @@ function deleteContact(id) {
   return true;
 }
 
+// Older/partial backups may restore contacts without their required settings row.
+function ensureContactSettings(id, dbRef = db) {
+  let row = dbRef.prepare('SELECT * FROM contact_settings WHERE contact_id = ?').get(id);
+  if (!row) {
+    dbRef.prepare('INSERT OR IGNORE INTO contact_settings(contact_id) SELECT id FROM contacts WHERE id = ?').run(id);
+    row = dbRef.prepare('SELECT * FROM contact_settings WHERE contact_id = ?').get(id);
+  }
+  return row;
+}
+
 function getSettings(id) {
-  const row = db.prepare('SELECT * FROM contact_settings WHERE contact_id = ?').get(id);
+  const row = ensureContactSettings(id);
   if (row && row.cat_weights && typeof row.cat_weights === 'string') {
     try {
       row.cat_weights = JSON.parse(row.cat_weights);
@@ -184,6 +194,7 @@ function getSettings(id) {
 }
 
 function updateSettings(id, fields = {}) {
+  if (!ensureContactSettings(id)) return;
   const cols = [
     'reply_min', 'reply_max', 'reply_merge_enabled', 'reply_merge_min', 'reply_merge_max',
     'reply_delay_min', 'reply_delay_max',
@@ -388,6 +399,7 @@ export {
   updateContact,
   deleteContact,
   getSettings,
+  ensureContactSettings,
   updateSettings,
   markReadAll,
   refreshQuoteTexts,

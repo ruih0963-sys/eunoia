@@ -5,6 +5,7 @@ import { drawCards, drawCardsForMember, drawPokeCard } from './cardDraw.service'
 import * as notification from './notification.service'
 import * as settingsRepo from '../repositories/settings.repo'
 import * as chatRepo from '../repositories/chat.repo'
+import { ensureContactSettings } from '../repositories/contacts.repo'
 import * as walletRepo from '../repositories/wallet.repo'
 import { readCfg, cfgReady, minimaxTtsBlob } from '../../utils/minimax'
 import { quoteBodyOf } from '@/utils/quoteText'
@@ -401,7 +402,7 @@ function drawMergedForMember(dbRef, groupId, memberId, n) {
 
 function scheduleReply(dbRef, contactId) {
   const d = dbRef || db;
-  const st = d.prepare('SELECT * FROM contact_settings WHERE contact_id = ?').get(contactId);
+  const st = ensureContactSettings(contactId, d);
   if (!st) return;
   // 已拉黑：收不到对方的消息（不再生成回复），但对方仍会"看"我发的消息——
   // 稍等 1.5~3 秒把我的消息标为已读（已送达→已读）并广播，只是永远不会有回复内容
@@ -463,7 +464,7 @@ function scheduleReply(dbRef, contactId) {
   }
 
   notification.broadcast('typing', { contactId, typing: true });
-  // 对方开始输入 = 处于"回复时间"。已读时间点：延迟 2~4 秒（模拟"看完消息再回"）。
+  // 对方开始输入 = 处于"回复时间"。单聊约 1 秒后标记已读，回复仍遵循配置的延迟。
   // 落库一律改走 replyQueue（预约式）：字卡与引用在「调度当下」抽好写进系统闹钟，
   // 安卓退后台 / 进程被杀也能由系统弹出真实内容，回前台 / 点通知时再补落库。
 
@@ -474,13 +475,14 @@ function scheduleReply(dbRef, contactId) {
       st.reply_delay_min || 1,
       Math.max(st.reply_delay_min || 1, st.reply_delay_max || 5)
     );
-    // 已读延迟：2~4 秒，且不超过实际回复延迟（回复落库时 flushItem 也会兜底标已读）
-    const readDelayMs = Math.max(1, Math.min(randInt(2, 4), delaySec)) * 1000;
+    // Notify the UI when the read receipt is persisted, independently of reply delivery.
+    const readDelayMs = 1000;
     setTimeout(
       guard(() => {
         d.prepare(
           "UPDATE chat_messages SET read = 1, read_receipt = 'read' WHERE contact_id = ? AND sender = 'me' AND read_receipt != 'read'"
         ).run(contactId);
+        notification.broadcast('messages_read', { contactId });
       }),
       readDelayMs
     );

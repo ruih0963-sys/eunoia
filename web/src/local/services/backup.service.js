@@ -787,6 +787,11 @@ export async function importBackup(payload, mode, onProgress) {
     } else {
       inserted = await applyMerge(tables, known, refTables, ctx)
     }
+    // Partial backups can reference contacts but omit contact_settings entirely.
+    // Restore only missing rows; preserve all settings supplied by the backup or already present.
+    db.prepare(`INSERT OR IGNORE INTO contact_settings(contact_id)
+      SELECT id FROM contacts
+      WHERE NOT EXISTS (SELECT 1 FROM contact_settings WHERE contact_id = contacts.id)`).run()
     fixSequences(known)
   } catch (e) {
     /* 导入中途失败：回滚内存库到最后一次成功落盘的状态，避免把「被删空 / 半成品」的库
