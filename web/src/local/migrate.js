@@ -30,6 +30,7 @@ export function migrate() {
   addCol('contact_desktop', 'card_bg_opacity', 'INTEGER DEFAULT 100')
   /* 回复设置：拼字卡（回复时把多张字卡拼成一条消息） */
   addCol('contact_settings', 'reply_merge_enabled', 'INTEGER DEFAULT 0')
+  addCol('contact_settings', 'auto_collect_cards_enabled', 'INTEGER DEFAULT 0')
   addCol('contact_settings', 'reply_merge_min', 'INTEGER DEFAULT 1')
   addCol('contact_settings', 'reply_merge_max', 'INTEGER DEFAULT 3')
   /* 朋友圈评论/回复：可带图片或表情包，可针对某条评论回复 */
