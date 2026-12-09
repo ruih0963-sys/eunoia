@@ -356,7 +356,7 @@ function sendUserMessage(dbRef, contactId, text, quoteId = null) {
     .run(contactId, text, seq, quoteId || null, quote_text, quote_image, Math.floor(Date.now() / 1000));
   const msg = d.prepare('SELECT * FROM chat_messages WHERE id = ?').get(info.lastInsertRowid);
 
-  scheduleReply(d, contactId);
+  scheduleReply(d, contactId, msg.id);
   return msg;
 }
 
@@ -400,7 +400,7 @@ function drawMergedForMember(dbRef, groupId, memberId, n) {
   return [merged];
 }
 
-function scheduleReply(dbRef, contactId) {
+function scheduleReply(dbRef, contactId, collectSourceId = null) {
   const d = dbRef || db;
   const st = ensureContactSettings(contactId, d);
   if (!st) return;
@@ -501,7 +501,8 @@ function scheduleReply(dbRef, contactId) {
       cards,
       quote: pickQuoteForContact(d, contactId),
       favorite: true, // 与原 maybeContactFavorite 一致
-      recall: true     // 与原 maybeContactRecall 一致
+      recall: true,    // 与原 maybeContactRecall 一致
+      collectSourceId  // 仅 sendUserMessage 的正常单聊回复携带来源 ID
     });
     return;
   }
@@ -669,7 +670,7 @@ function buildReplySpecs(contactId, cards, memberId, { quote = null, allowVoice 
      用户随后立刻切后台也不会漏预约（这是「后台收不到弹窗」的关键修复点）。
    rawSpecs：调用方已直接构造好的 spec（如选择题回答的纯文本），跳过抽卡与语音转换。
    favorite：落库后小概率收藏我的消息；recall：落库后小概率撤回刚发的回复。 */
-function deliverViaQueue({ contactId, groupId = null, deliverAtMs, cards = [], rawSpecs = null, memberId = null, quote = null, favorite = false, recall = false, allowVoice = true, textMode = 'card' }) {
+function deliverViaQueue({ contactId, groupId = null, deliverAtMs, cards = [], rawSpecs = null, memberId = null, quote = null, favorite = false, recall = false, allowVoice = true, textMode = 'card', collectSourceId = null }) {
   try {
     const specs = rawSpecs || buildReplySpecs(contactId, cards, memberId, { quote, allowVoice, textMode });
     if (!specs.length) return;
@@ -678,7 +679,7 @@ function deliverViaQueue({ contactId, groupId = null, deliverAtMs, cards = [], r
       groupId,
       deliverAtMs,
       specs,
-      meta: { favorite, recall }
+      meta: { favorite, recall, collectSourceId }
     });
   } catch (e) {
     console.error('[deliverViaQueue]', e.message);
