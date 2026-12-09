@@ -177,6 +177,15 @@
         </template>
       </div>
 
+      <!-- 随机收藏我的文字到当前联系人的专属主字卡库 -->
+      <div class="panel sec row-between">
+        <div class="row-main">
+          <div class="row-title">自动收藏字卡</div>
+          <p class="hint">开启后，单聊每轮正常回复有10%概率随机收藏最近的我的文字消息，加入对方专属主字卡库（未分组），自动去重。</p>
+        </div>
+        <ToggleSwitch v-model="autoCollectCards" @update:modelValue="queueSave" />
+      </div>
+
       <!-- 已读不回（按概率） -->
       <div class="panel sec row-between">
         <div class="row-main">
@@ -296,6 +305,7 @@ function parseWeights(raw) {
 const showRead = ref(true)
 const readStyle = ref('text')
 const readNoReply = ref(false)
+const autoCollectCards = ref(false)
 function pickStyle(v) {
   readStyle.value = v
   queueSave()
@@ -322,7 +332,8 @@ async function doSave() {
       gen_ratio: Math.max(0, Math.min(100, Number(genRatio.value) || 0)),
       show_read_receipt: showRead.value ? 1 : 0,
       read_receipt_style: readStyle.value,
-      read_no_reply: readNoReply.value ? 1 : 0
+      read_no_reply: readNoReply.value ? 1 : 0,
+      auto_collect_cards_enabled: autoCollectCards.value ? 1 : 0
     })
   } catch (e) {
     notify('保存失败：' + e.message)
@@ -360,6 +371,7 @@ onMounted(async () => {
   showRead.value = Number(s.show_read_receipt ?? 1) !== 0
   readStyle.value = s.read_receipt_style === 'check' ? 'check' : 'text'
   readNoReply.value = Number(s.read_no_reply ?? 0) !== 0
+  autoCollectCards.value = Number(s.auto_collect_cards_enabled ?? 0) === 1
 })
 </script>
 
