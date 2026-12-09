@@ -197,6 +197,7 @@ function updateSettings(id, fields = {}) {
   if (!ensureContactSettings(id)) return;
   const cols = [
     'reply_min', 'reply_max', 'reply_merge_enabled', 'reply_merge_min', 'reply_merge_max',
+    'auto_collect_cards_enabled',
     'reply_delay_min', 'reply_delay_max',
     'answer_delay_min', 'answer_delay_max',
     'cat_weights', 'gen_ratio', 'proactive_enabled', 'proactive_count',
