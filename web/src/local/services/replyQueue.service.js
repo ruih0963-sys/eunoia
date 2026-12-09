@@ -217,6 +217,31 @@ function dispatchToNative(item, delayMs) {
    mode：
      'live'     = 前台实时投递 → 正常弹应用内横条
      'backfill' = 回前台 / 点通知时补落库 → silent，只更新数据，不重复弹横条/通知 */
+// 仅在用户文字引发的单聊回复实际送达后触发；已抽好的本轮回复不受新增字卡影响。
+function maybeCollectUserCard(contactId, sourceMessageId) {
+  try {
+    if (!sourceMessageId) return false
+    const st = db.prepare('SELECT auto_collect_cards_enabled, blocked FROM contact_settings WHERE contact_id = ?').get(contactId)
+    if (Number(st?.auto_collect_cards_enabled) !== 1 || Number(st?.blocked) === 1) return false
+    const contact = db.prepare('SELECT kind FROM contacts WHERE id = ?').get(contactId)
+    if (!contact || contact.kind !== 'person') return false
+    const source = db.prepare("SELECT id FROM chat_messages WHERE id = ? AND contact_id = ? AND sender = 'me' AND content_type = 'text' AND COALESCE(recalled, 0) = 0 AND TRIM(COALESCE(text, '')) != ''").get(sourceMessageId, contactId)
+    if (!source || Math.random() >= 0.10) return false
+    // 按消息 ID 截取触发该轮回复之前的最近200条，不抽取之后才发出的内容。
+    const rows = db.prepare('SELECT sender, content_type, text, asset_path, recalled FROM chat_messages WHERE contact_id = ? AND id <= ? ORDER BY id DESC LIMIT 200').all(contactId, source.id)
+    const existing = new Set(db.prepare("SELECT content FROM cards WHERE scope = 'contact' AND owner_contact_id = ? AND category = 'main'").all(contactId).map(r => String(r.content || '').trim()))
+    const candidates = [...new Set(rows.filter(m => m.sender === 'me' && m.content_type === 'text' && !m.asset_path && !Number(m.recalled) && typeof m.text === 'string').map(m => m.text.trim()).filter(t => t && t.length <= 300 && !/[<>&|]/.test(t) && !t.startsWith('/') && !existing.has(t)))]
+    if (!candidates.length) return false
+    const chosen = candidates[Math.floor(Math.random() * candidates.length)]
+    // 未分组的主字卡也参与现有抽卡；不触碰通用库、其他联系人或统计收藏。
+    const info = db.prepare("INSERT INTO cards(group_id, category, scope, owner_contact_id, content, asset_path, duration, weight, created_at) VALUES(NULL, 'main', 'contact', ?, ?, NULL, NULL, 1, ?)").run(contactId, chosen, Math.floor(Date.now() / 1000))
+    return !!info
+  } catch (e) {
+    console.warn('[autoCollectCards] skipped', e)
+    return false
+  }
+}
+
 async function flushItem(id, mode = 'backfill') {
   loadQueue()
   const item = queue.get(id)
@@ -247,6 +272,9 @@ async function flushItem(id, mode = 'backfill') {
       silent: mode === 'backfill'
     })
     notification.broadcast('badge_update', settingsRepo.getBadges())
+    if (item.groupId == null && item.meta?.collectSourceId && messages.length) {
+      maybeCollectUserCard(item.contactId, item.meta.collectSourceId)
+    }
     if (item.meta && item.meta.favorite) maybeContactFavorite(item.contactId)
     // 对方小概率撤回刚发出的这条回复（与 chat.service.maybeContactRecall 同语义：
     // 需开启 contact_recall_enabled 开关 + 10% 概率 + 2~6 秒后撤回）
