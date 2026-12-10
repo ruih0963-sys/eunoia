@@ -275,6 +275,38 @@ export function connect() {
     }
   })
 
+  /* 字卡自动收藏：独立于普通消息收藏与回复横条，避免同一轮通知互相覆盖。 */
+  source.addEventListener('contact_card_collected', (e) => {
+    try {
+      const { name, text } = JSON.parse(e.data)
+      const show = () => {
+        document.getElementById('auto-collected-card-toast')?.remove()
+        const tip = document.createElement('div')
+        tip.id = 'auto-collected-card-toast'
+        tip.setAttribute('role', 'status')
+        tip.style.cssText = 'position:fixed;top:calc(env(safe-area-inset-top, 0px) + 12px);left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 32px);box-sizing:border-box;z-index:2147483000;padding:13px 17px;border-radius:16px;background:#fff2f7;color:#81435d;box-shadow:0 5px 24px #0002;font:14px/1.5 system-ui,sans-serif;overflow-wrap:anywhere;'
+        const title = document.createElement('strong')
+        title.textContent = (name || '对方') + '悄悄收藏了你的一句话'
+        const preview = document.createElement('div')
+        preview.style.cssText = 'margin-top:4px;white-space:pre-wrap;'
+        const card = String(text || '')
+        preview.textContent = '「' + (card.length > 80 ? card.slice(0, 80) + '…' : card) + '」'
+        tip.append(title, preview)
+        document.body.appendChild(tip)
+        const timer = setTimeout(() => tip.remove(), 6500)
+        tip.addEventListener('click', () => { clearTimeout(timer); tip.remove() })
+      }
+      if (document.hidden) {
+        const onVisible = () => {
+          if (document.hidden) return
+          document.removeEventListener('visibilitychange', onVisible)
+          show()
+        }
+        document.addEventListener('visibilitychange', onVisible)
+      } else show()
+    } catch (err) { /* ignore */ }
+  })
+
   /* 联系人自己收藏了一首歌：弹窗提示 */
   source.addEventListener('music_fav', (e) => {
     try {
