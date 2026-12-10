@@ -305,49 +305,81 @@ export const useCallStore = defineStore('call', {
     minimize() { this.minimized = true; persistCall(this) },
     restore() { this.minimized = false; persistCall(this) },
 
-    /* 冷启动兜底：若上次是「通话进行中时进程被杀 / 页面刷新」（快照残留 active），
-       补写一条通话记录，避免凭空消失；随后清掉孤儿快照（该快照本用于 v2.3.4 前的
-       重载恢复，现已废弃，不清会永远残留 localStorage）。
-       与正常挂断(end)的区别：end 在进程存活时落库并清快照；本函数在进程已死的冷启动
-       才触发——温热启动（进程存活）不会重载，故不会误触发。 */
+    /* 冷启动恢复：只有已经接通且仍有 active 快照的通话才能恢复。
+       正常挂断、拒绝、未接听仍走 end() 并清除快照。
+       沿用旧版快照的 connectStart 和 hangupAt，不重新拨号或抽取挂断概率。 */
     recoverKilledCall() {
+      if (this.active) return false
       let snap
       try {
         const raw = localStorage.getItem(CALL_SNAPSHOT_KEY)
-        if (!raw) return
+        if (!raw) return false
         snap = JSON.parse(raw)
-      } catch (e) { clearCallSnapshot(); return }
-      // 无快照 / 快照非进行中 / 无联系人 → 直接清掉孤儿数据
-      if (!snap || !snap.active || !snap.contactId) { clearCallSnapshot(); return }
+      } catch (e) { clearCallSnapshot(); return false }
+      if (!snap || !snap.active || !snap.contactId) { clearCallSnapshot(); return false }
 
+      const start = Number(snap.connectStart)
+      if (snap.phase === 'connected' && Number.isFinite(start) && start > 0 && start <= Date.now()) {
+        clearTimeout(decideTimer)
+        clearTimeout(inviteTimer)
+        clearTimeout(hangupTimer)
+        clearInterval(tickTimer)
+        clearJoinTimers()
+        decideTimer = inviteTimer = hangupTimer = tickTimer = null
+        this.contactId = snap.contactId
+        this.name = snap.name || '对方'
+        this.avatar = snap.avatar || ''
+        this.avatarShape = snap.avatarShape || 'circle'
+        this.avatarRadius = snap.avatarRadius ?? 12
+        this.direction = snap.direction === 'incoming' ? 'incoming' : 'outgoing'
+        this.initiator = snap.initiator || (this.direction === 'incoming' ? 'contact' : 'me')
+        this.initiatorMemberId = snap.initiatorMemberId ?? null
+        this.initiatorName = snap.initiatorName || ''
+        this.isGroup = !!snap.isGroup
+        this.groupJoined = Array.isArray(snap.groupJoined) ? snap.groupJoined : []
+        this.groupMembers = Array.isArray(snap.groupMembers) ? snap.groupMembers : []
+        this.selfPart = snap.selfPart || null
+        this.hangupProb = Number.isFinite(Number(snap.hangupProb)) ? Number(snap.hangupProb) : 10
+        this.pending = null
+        this.connectStart = start
+        this.seconds = Math.max(0, Math.floor((Date.now() - start) / 1000))
+        this.minimized = !!snap.minimized
+        this.phase = 'connected'
+        this.active = true
+        tickTimer = setInterval(() => {
+          if (this.active && this.phase === 'connected')
+            this.seconds = Math.max(0, Math.floor((Date.now() - this.connectStart) / 1000))
+        }, 1000)
+        // 保留原定的对方挂断时间；无计划则不额外抽签。
+        const savedAt = Number(snap.hangupAt)
+        hangupAt = Number.isFinite(savedAt) && savedAt > 0 ? savedAt : null
+        if (hangupAt !== null) {
+          hangupTimer = setTimeout(() => {
+            hangupTimer = null
+            if (this.active && this.phase === 'connected') this.end('hangup_by_them')
+          }, Math.max(0, Math.min(2147483647, hangupAt - Date.now())))
+        }
+        if (this.isGroup) startGroupTick(this)
+        startCallKeep(this.name)
+        persistCall(this)
+        return true
+      }
+
+      // 未接通的来电/拨号不自动重拨；保留原本未接听或取消的记录行为。
       const contactId = String(snap.contactId)
       const byThem = snap.direction === 'incoming'
-      const connected = !!snap.connectStart
-      /* 时长：以接通时刻到此刻估算（进程死亡瞬间未知，取上限；用户通常很快重开，
-         误差仅等于「被杀 → 重开」这段空闲时间）。 */
-      const duration = snap.connectStart
-        ? Math.max(0, Math.floor((Date.now() - snap.connectStart) / 1000))
-        : 0
-      /* 结果判定（与 end() 对齐）：
-         · 已接通后被打断 → 'terminated'（应用被关闭，附时长）
-         · 对方来电未接听即被打断 → 'missed'
-         · 我方振铃中未接通即被打断 → 'cancelled' */
-      let result
-      if (connected) result = 'terminated'
-      else if (byThem) result = 'missed'
-      else result = 'cancelled'
-
+      clearCallSnapshot()
       try {
         sendCallRecord(contactId, {
-          duration,
-          result,
+          duration: 0,
+          result: byThem ? 'missed' : 'cancelled',
           sender: byThem ? 'contact' : 'me',
           initiatorMemberId: snap.initiator === 'member' ? snap.initiatorMemberId : null
         })
           .then((msg) => { useChatStore().push(contactId, msg) })
           .catch(() => {})
       } catch (e) { /* ignore */ }
-      clearCallSnapshot()
+      return false
     },
 
     /* 结束通话并落库通话记录 */
@@ -370,6 +402,8 @@ export const useCallStore = defineStore('call', {
       const connected = !!this.connectStart
       // 发起方：对方打来的通话，记录气泡落在对方那边（左侧）
       const byThem = this.direction === 'incoming'
+      const memberId = this.initiator === 'member' ? this.initiatorMemberId : null
+      hangupAt = null
       // 通话时长按接通时刻精确计算（毫秒 → 秒），避免 1 秒粒度导致刚接通就挂断显示"已取消"
       const duration = this.connectStart
         ? Math.max(0, Math.floor((Date.now() - this.connectStart) / 1000))
@@ -402,7 +436,7 @@ export const useCallStore = defineStore('call', {
           result,
           sender: byThem ? 'contact' : 'me',
           // 群聊成员发起的来电：气泡归属该成员（author_member_id）
-          initiatorMemberId: this.initiator === 'member' ? this.initiatorMemberId : null
+          initiatorMemberId: memberId
         })
         const chat = useChatStore()
         chat.push(contactId, msg)
