@@ -6,7 +6,7 @@
         <header class="cov-head">
           <button class="hd-btn" @click="goBack"><AppIcon name="back" :size="22" /></button>
           <div class="hd-right">
-            <button class="hd-btn" @click="router.push('/moments/compose')"><AppIcon name="plus" :size="22" /></button>
+            <button type="button" class="hd-btn" aria-label="发布朋友圈" :disabled="openingComposer" @click.stop="openComposer"><AppIcon name="plus" :size="22" /></button>
             <button class="hd-btn" @click="openSettings"><AppIcon name="more" :size="22" /></button>
           </div>
         </header>
@@ -24,6 +24,7 @@
 
       <!-- ═══ 时间线（微信朋友圈式：头像左，内容右） ═══ -->
       <div class="timeline">
+        <button type="button" class="compose-entry" :disabled="openingComposer" @click.stop="openComposer">{{ openingComposer ? '正在打开…' : '＋ 发布朋友圈' }}</button>
         <div v-if="!list.length" class="tl-empty">还没有动态，点右上角 ＋ 发布第一条吧。</div>
         <article v-for="m in list" :key="m.id" class="post">
           <AppAvatar
@@ -234,6 +235,22 @@ const contactsStore = useContactsStore()
 const toast = useNotificationsStore()
 const settingsStore = useSettingsStore()
 const router = useRouter()
+const openingComposer = ref(false)
+async function openComposer() {
+  if (openingComposer.value) return
+  openingComposer.value = true
+  try {
+    const failure = await router.push({ name: 'moment-compose' })
+    if (failure && router.currentRoute.value.name !== 'moment-compose') {
+      toast.pushToast({ title: '未能打开发布页', text: '请再试一次' })
+    }
+  } catch (err) {
+    console.warn('[moments] open composer failed', err)
+    toast.pushToast({ title: '发布页加载失败', text: '请检查网站是否已更新，再试一次' })
+  } finally {
+    openingComposer.value = false
+  }
+}
 
 const contacts = computed(() => contactsStore.list || [])
 const deskCache = useDeskCacheStore()
@@ -660,6 +677,10 @@ html[data-theme='dark'] .cover::before { background: rgba(0, 0, 0, 0.4); }
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.25));
 }
 .hd-btn:active { opacity: 0.7; }
+.hd-btn { cursor: pointer; touch-action: manipulation; }
+.hd-btn :deep(svg) { pointer-events: none; }
+.compose-entry { align-self: flex-end; border: 1px solid var(--border); border-radius: 999px; padding: 9px 15px; background: var(--bg-screen); color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; touch-action: manipulation; margin: 0 0 6px; }
+.compose-entry:disabled { opacity: .6; }
 .hd-right { margin-left: auto; display: flex; gap: 2px; }
 
 /* 身份：右下角头像压住封面下边缘，名字在头像左侧（白色） */
