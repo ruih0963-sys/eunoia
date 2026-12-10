@@ -13,6 +13,7 @@ import DivinationView from '@/views/DivinationView.vue'
 import LettersView from '@/views/LettersView.vue'
 import MailboxView from '@/views/MailboxView.vue'
 import MomentsView from '@/views/MomentsView.vue'
+import MomentComposeView from '@/views/MomentComposeView.vue'
 import DiaryView from '@/views/DiaryView.vue'
 import MemoView from '@/views/MemoView.vue'
 import MoodView from '@/views/MoodView.vue'
@@ -63,7 +64,7 @@ const routes = [
   { path: '/home-card-settings', name: 'home-card-settings', component: HomeCardSettingsView },
   { path: '/workspace', name: 'workspace', component: WorkspaceView },
   { path: '/moments', name: 'moments', component: MomentsView },
-  { path: '/moments/compose', name: 'moment-compose', component: () => import('@/views/MomentComposeView.vue') },
+  { path: '/moments/compose', name: 'moment-compose', component: MomentComposeView },
   { path: '/letters', name: 'letters', component: LettersView },
   { path: '/contacts/:id/mailbox', name: 'mailbox', component: MailboxView, props: true },
   { path: '/divination', name: 'divination', component: DivinationView },
