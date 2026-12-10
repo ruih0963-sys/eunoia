@@ -235,7 +235,12 @@ function maybeCollectUserCard(contactId, sourceMessageId) {
     const chosen = candidates[Math.floor(Math.random() * candidates.length)]
     // 未分组的主字卡也参与现有抽卡；不触碰通用库、其他联系人或统计收藏。
     const info = db.prepare("INSERT INTO cards(group_id, category, scope, owner_contact_id, content, asset_path, duration, weight, created_at) VALUES(NULL, 'main', 'contact', ?, ?, NULL, NULL, 1, ?)").run(contactId, chosen, Math.floor(Date.now() / 1000))
-    return !!info
+    if (info && info.changes !== 0) {
+      const contactInfo = effectiveContactInfo(contactId)
+      notification.broadcast('contact_card_collected', { contactId, name: contactInfo.name, avatar: contactInfo.avatar, text: chosen })
+      return true
+    }
+    return false
   } catch (e) {
     console.warn('[autoCollectCards] skipped', e)
     return false
