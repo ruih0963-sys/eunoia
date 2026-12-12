@@ -226,7 +226,7 @@ function maybeCollectUserCard(contactId, sourceMessageId) {
     const contact = db.prepare('SELECT kind FROM contacts WHERE id = ?').get(contactId)
     if (!contact || contact.kind !== 'person') return false
     const source = db.prepare("SELECT id FROM chat_messages WHERE id = ? AND contact_id = ? AND sender = 'me' AND content_type = 'text' AND COALESCE(recalled, 0) = 0 AND TRIM(COALESCE(text, '')) != ''").get(sourceMessageId, contactId)
-    if (!source || Math.random() >= 0.10) return false
+    if (!source || Math.random() >= 0.20) return false
     // 按消息 ID 截取触发该轮回复之前的最近200条，不抽取之后才发出的内容。
     const rows = db.prepare('SELECT sender, content_type, text, asset_path, recalled FROM chat_messages WHERE contact_id = ? AND id <= ? ORDER BY id DESC LIMIT 200').all(contactId, source.id)
     const existing = new Set(db.prepare("SELECT content FROM cards WHERE scope = 'contact' AND owner_contact_id = ? AND category = 'main'").all(contactId).map(r => String(r.content || '').trim()))
