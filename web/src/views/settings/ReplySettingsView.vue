@@ -181,7 +181,7 @@
       <div class="panel sec row-between">
         <div class="row-main">
           <div class="row-title">自动收藏字卡</div>
-          <p class="hint">开启后，单聊每轮正常回复有10%概率随机收藏最近的我的文字消息，加入对方专属主字卡库（未分组），自动去重。</p>
+          <p class="hint">开启后，单聊每轮正常回复有20%概率随机收藏最近的我的文字消息，加入对方专属主字卡库（未分组），自动去重。</p>
         </div>
         <ToggleSwitch v-model="autoCollectCards" @update:modelValue="queueSave" />
       </div>
