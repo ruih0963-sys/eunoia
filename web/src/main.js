@@ -7,6 +7,7 @@ import { startTicks } from './local/ticks'
 import './styles/theme.css'
 import './styles/animations.css'
 import './styles/module.css'
+import './utils/amoret-backup.js'
 
 // 本地版：立即挂载应用（App.vue 在 dbReady 前显示骨架屏），
 // 数据库在后台并行初始化；就绪后 App.vue 的 dbReady.then 会加载各 store。
@@ -79,7 +80,7 @@ if (isWebView()) {
 
 // Amoret: expose only the existing full-export format, on request from its local bridge.
 // No automatic upload, timer, download dialog or restore is triggered by the website.
-if (window.FeiyuBridge) {
+{
   window.__amoretBuildBackupBlob = async () => {
     await dbReady
     if (!canAutoBackup()) throw new Error('数据库尚未就绪或正在导入')
@@ -98,3 +99,5 @@ if (window.FeiyuBridge) {
     return new Blob(parts, { type: 'application/json' })
   }
 }
+
+window.AmoretBackup.start(() => window.__amoretBuildBackupBlob())

@@ -38,6 +38,7 @@
       <!-- 数据备份 -->
       <div class="panel sec">
         <div class="sec-title">数据备份</div>
+        <button class="mini-btn" type="button" @click="openAmoretBackup">Amoret · 备份与同步</button>
         <p class="bk-hint">
           导出为 JSON 文件保存，换设备 / 换浏览器时导入即可恢复。图片、语音等附件都存在数据库里，会一起打包进备份。
         </p>
@@ -178,6 +179,8 @@
 </template>
 
 <script setup>
+function openAmoretBackup() { window.AmoretBackup?.open() }
+
 import { ref, computed, onMounted } from 'vue'
 import AppHeader from '@/components/layout/AppHeader.vue'
 import Modal from '@/components/common/Modal.vue'

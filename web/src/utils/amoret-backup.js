@@ -1,0 +1,262 @@
+/* Amoret private backups v1. No automatic restores or chat writes. */
+(function () {
+  'use strict';
+  if (window.AmoretBackup) return;
+  const SITE = location.pathname.startsWith('/eunoia') ? 'ashveil' : 'acheron';
+  const NAME = SITE === 'ashveil' ? 'Ashveil' : 'Acheron';
+  const BASE = 'https://rosjyifyitywdwolxlso.supabase.co';
+  const APIKEY = 'sb_publishable_dYHgX-kmIQckkV9SGmgCPw_oonYEXQW';
+  const BUCKET = 'amoret-backups';
+  const DAY = 86400000, MAX = 45 * 1024 * 1024, KEEP = 5;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  let busy = false, started = false, adapter = null, panel = null, statusEl = null;
+  let current = null;
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  function notice(s) { if (statusEl) statusEl.textContent = s; }
+  function readable(e) { return String(e && e.message || e).slice(0,240); }
+  async function store(mode, value) {
+    const db = await new Promise((resolve,reject) => {
+      const req = indexedDB.open('amoret-private-backup-v1',1);
+      req.onupgradeneeded = () => req.result.createObjectStore('config');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(new Error('无法打开本地备份配置'));
+      req.onblocked = () => reject(new Error('请关闭其他正在更新备份的页面'));
+    });
+    try {
+      return await new Promise((resolve,reject) => {
+        const tx = db.transaction('config',mode === 'get' ? 'readonly' : 'readwrite');
+        const os = tx.objectStore('config');
+        const r = mode === 'get' ? os.get(SITE) : mode === 'delete' ? os.delete(SITE) : os.put(value,SITE);
+        tx.oncomplete = () => resolve(r.result);
+        tx.onerror = tx.onabort = () => reject(new Error('无法保存本地加密配置'));
+      });
+    } finally { db.close(); }
+  }
+  async function config() { current = await store('get'); return current; }
+  async function persist(c) { await store('put',c); current=c; }
+  function lock(fn) {
+    if (navigator.locks && navigator.locks.request) return navigator.locks.request('amoret-backup:'+SITE,fn);
+    return fn();
+  }
+  async function request(path, {method='GET', token, body, raw=false, headers={}, timeout=120000} = {}) {
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(),timeout);
+    try {
+      const res = await fetch(BASE+path,{method,headers:{apikey:APIKEY,
+        ...(token ? {Authorization:'Bearer '+token} : {}),
+        ...(body !== undefined ? {'Content-Type':raw ? 'application/octet-stream' : 'application/json'} : {}),
+        ...headers}, body:body === undefined ? undefined : raw ? body : JSON.stringify(body),
+        cache:'no-store', signal:ctl.signal});
+      if (!res.ok) {
+        let detail; try {detail=await res.json();} catch (_) {detail={};}
+        const err=new Error((detail.msg || detail.message || detail.error_description || detail.error || '请求失败')+' ('+res.status+')');
+        err.status=res.status; throw err;
+      }
+      return res;
+    } finally {clearTimeout(timer);}
+  }
+  async function auth(path,body) { return (await request('/auth/v1/'+path,{method:'POST',body})).json(); }
+  function normalizeSession(s,old) {
+    if (!s.access_token || !s.refresh_token) throw new Error('请先完成邮箱验证，再登录');
+    const user=s.user || old && old.user;
+    if (!user || !/^[0-9a-f-]{36}$/i.test(user.id)) throw new Error('无法验证账户身份');
+    if(old && old.user && old.user.id!==user.id) throw new Error('账户身份发生变化，请重新登录');
+    return {access_token:s.access_token,refresh_token:s.refresh_token,expires_at:Date.now()+Number(s.expires_in||3600)*1000,user:{id:user.id,email:user.email||old?.user?.email||''}};
+  }
+  async function refresh(c) {
+    if (!c || !c.session) throw new Error('请先登录备份账户');
+    if (c.session.expires_at > Date.now()+90000) return c;
+    const s=await auth('token?grant_type=refresh_token',{refresh_token:c.session.refresh_token});
+    c={...c,session:normalizeSession(s,c.session)};
+    await persist(c); return c;
+  }
+  const objectPath = path => path.split('/').map(encodeURIComponent).join('/');
+  const obj = path => '/storage/v1/object/'+BUCKET+'/'+objectPath(path);
+  async function upload(c,path,blob) {
+    await request(obj(path),{method:'POST',token:c.session.access_token,body:blob,raw:true,headers:{'x-upsert':'false','cache-control':'no-store'}});
+  }
+  async function download(c,path) {
+    return (await request('/storage/v1/object/authenticated/'+BUCKET+'/'+objectPath(path),{token:c.session.access_token})).blob();
+  }
+  async function list(c,site=SITE,search='') {
+    const prefix=c.session.user.id+'/'+site;
+    let rows=[];
+    for(let offset=0;offset<1000;offset+=100) {
+      const items=await (await request('/storage/v1/object/list/'+BUCKET,{method:'POST',token:c.session.access_token,body:{prefix,limit:100,offset,sortBy:{column:'name',order:'desc'},search}})).json();
+      if(!Array.isArray(items)) throw new Error('云端备份列表异常');
+      rows.push(...items.filter(x=>x.id && typeof x.name==='string'));
+      if(items.length<100) break;
+    }
+    return rows;
+  }
+  async function derive(pass,uid) {
+    if (!window.isSecureContext || !crypto.subtle) throw new Error('此环境不支持安全加密');
+    if (pass.length<12) throw new Error('加密口令至少12个字符，请妥善保管');
+    const raw=await crypto.subtle.importKey('raw',enc.encode(pass),'PBKDF2',false,['deriveKey']);
+    const salt=await crypto.subtle.digest('SHA-256',enc.encode('Amoret backup key v1:'+uid));
+    return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},raw,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  }
+  async function seal(blob,key,path,compress=true) {
+    let flag=0;
+    if(compress && typeof CompressionStream==='function') {
+      blob=await new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+      flag=1;
+    }
+    if(blob.size+33>MAX) throw new Error('备份压缩后超过45MB，请先使用原有导出功能保存完整备份');
+    const header=new Uint8Array(17);
+    header.set([65,77,82,49,flag]);header.set(crypto.getRandomValues(new Uint8Array(12)),5);
+    const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv:header.slice(5),additionalData:enc.encode(path+'|'+flag)},key,await blob.arrayBuffer());
+    return new Blob([header,ciphertext],{type:'application/octet-stream'});
+  }
+  async function unseal(blob,key,path) {
+    const buf=new Uint8Array(await blob.arrayBuffer());
+    if(buf.length<33 || buf[0]!==65 || buf[1]!==77 || buf[2]!==82 || buf[3]!==49 || buf[4]>1) throw new Error('备份文件格式不正确');
+    let plain;
+    try {plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:buf.slice(5,17),additionalData:enc.encode(path+'|'+buf[4])},key,buf.subarray(17));}
+    catch (_) {throw new Error('加密口令不匹配，或备份文件已损坏');}
+    let out=new Blob([plain],{type:'application/json'});
+    if(buf[4]) {
+      if(typeof DecompressionStream!=='function') throw new Error('当前浏览器不支持解压，请使用新版浏览器');
+      out=await new Response(out.stream().pipeThrough(new DecompressionStream('gzip'))).blob();
+    }
+    return out;
+  }
+  async function verifyKey(c) {
+    const name='keycheck-v1.amr', path=c.session.user.id+'/acheron/'+name;
+    const rows=await list(c,'acheron',name);
+    if(!rows.some(x=>x.name===name)) {
+      const probe=await seal(new Blob(['Amoret private key v1']),c.key,path,false);
+      try {await upload(c,path,probe);}
+      catch(e) {
+        const again=await list(c,'acheron',name);
+        if(!again.some(x=>x.name===name)) throw e;
+      }
+    }
+    const plain=await unseal(await download(c,path),c.key,path);
+    if(await plain.text()!=='Amoret private key v1') throw new Error('密钥校验失败');
+  }
+  function snapshots(rows) {return rows.filter(x=>/^\d{13}-[a-f0-9]{32}-[a-f0-9]{32}\.amr$/.test(x.name)).sort((a,b)=>b.name.localeCompare(a.name));}
+  const randomId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+  async function runBackup(manual=false) {
+    if(busy || !adapter) return;
+    busy=true;
+    try {await lock(async()=>{
+      let c=await config();
+      if(!c || !c.key || (!manual&&!c.enabled)) return;
+      if(!manual && (Date.now()-(c.lastAttempt||0)<300000 || Date.now()-(c.lastSuccess||0)<DAY)) return;
+      c=await refresh(c);
+      c={...c,lastAttempt:Date.now()};await persist(c);
+      notice('正在读取本地备份，请勿关闭页面');
+      const blob=await adapter();
+      if(!(blob instanceof Blob)||blob.size<20) throw new Error('本地备份未准备好');
+      // The key was checked at login. Check again before upload to prevent mixed passphrases.
+      await verifyKey(c);
+      const name=Date.now()+'-'+c.device+'-'+randomId()+'.amr';
+      const path=c.session.user.id+'/'+SITE+'/'+name;
+      const sealed=await seal(blob,c.key,path);
+      notice('正在加密上传（'+(sealed.size/1048576).toFixed(1)+' MB）');
+      await upload(c,path,sealed);
+      const rows=snapshots(await list(c));
+      if(!rows.some(x=>x.name===name && Number(x.metadata?.size)===sealed.size)) {
+        throw new Error('上传后未能核实文件大小，已保留全部历史备份');
+      }
+      c={...c,lastSuccess:Date.now(),lastError:''};await persist(c);
+      notice('备份成功：'+new Date(c.lastSuccess).toLocaleString());
+      // Delete only older snapshots from this device, and only after a new file is verified.
+      const own=rows.filter(x=>x.name.split('-')[1]===c.device);
+      const stale=own.filter((x,i)=>i>=KEEP || (i>0 && Date.now()-Number(x.name.slice(0,13))>30*DAY));
+      if(stale.length) {
+        try {
+          await request('/storage/v1/object/'+BUCKET,{method:'DELETE',token:c.session.access_token,body:{prefixes:stale.map(x=>c.session.user.id+'/'+SITE+'/'+x.name)}});
+        } catch(e) { notice('备份成功，旧版本清理失败：'+readable(e)); }
+      }
+    });} catch(e) {
+      notice('备份未完成：'+readable(e));
+      try{const c=await config();if(c)await persist({...c,lastError:readable(e),lastAttempt:Date.now()});}catch(_){}
+      if(manual) alert('备份未完成：'+readable(e));
+    } finally {busy=false;}
+  }
+  async function backupList(target) {
+    await lock(async()=>{
+      const c=await refresh(await config()), rows=snapshots(await list(c));
+      target.replaceChildren();
+      if(!rows.length) target.textContent='暂无云端备份';
+      for(const row of rows) {
+        const label=new Date(Number(row.name.slice(0,13))).toLocaleString();
+        const d=document.createElement('div');d.style.cssText='display:flex;align-items:center;gap:8px;margin:8px 0;flex-wrap:wrap';
+        const t=document.createElement('span');t.textContent=label+' · '+(row.name.split('-')[1]===c.device?'本机':'其他设备')+' · '+(Number(row.metadata?.size||0)/1048576).toFixed(1)+'MB';
+        d.append(t,button('下载恢复文件',()=>perform(async()=>{
+          const latest=await refresh(await config());
+          const path=latest.session.user.id+'/'+SITE+'/'+row.name;
+          notice('正在下载并解密');
+          const data=await unseal(await download(latest,path),latest.key,path);
+          const url=URL.createObjectURL(data), a=document.createElement('a');
+          a.href=url;a.download=SITE+'-backup-'+new Date(Number(row.name.slice(0,13))).toISOString().replace(/[:.]/g,'-')+'.json';
+          document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+          notice('已生成恢复文件，请使用本站原有导入功能；不会自动覆盖本地记录。');
+        })));
+        target.append(d);
+      }
+    });
+  }
+  function button(text,action) {
+    const b=document.createElement('button');b.type='button';b.textContent=text;
+    b.style.cssText='border:1px solid #d7b0c3;border-radius:9px;padding:9px 12px;background:#f9edf3;color:#68465a;font:inherit;cursor:pointer;margin:3px 3px 3px 0';
+    b.onclick=()=>{Promise.resolve(action()).catch(e=>notice(readable(e)));};return b;
+  }
+  async function perform(fn) {
+    if(busy){notice('有任务正在进行，请稍后再操作');return;}
+    busy=true;try{await fn();}catch(e){notice(readable(e));}finally{busy=false;}
+  }
+  function paragraph(text) {const p=document.createElement('p');p.textContent=text;p.style.cssText='font-size:13px;line-height:1.55;margin:9px 0';return p;}
+  function input(type,placeholder) {const i=document.createElement('input');i.type=type;i.placeholder=placeholder;i.autocomplete=type==='email'?'email':'off';i.style.cssText='box-sizing:border-box;width:100%;font:inherit;border:1px solid #d7b0c3;border-radius:8px;padding:10px;margin:5px 0;background:white;color:#352330';return i;}
+  async function render() {
+    if(!panel)return;
+    const c=await config();
+    panel.replaceChildren();
+    const h=document.createElement('h3');h.textContent=NAME+' · 备份与同步';h.style.margin='0 0 10px';
+    panel.append(h,button('关闭',()=>{if(panel){panel.parentElement.remove();panel=null;statusEl=null;}}),
+      paragraph('云端仅保存加密备份。两端使用同一账户、同一加密口令即可下载恢复文件。此版本不自动合并或覆盖聊天记录。'));
+    statusEl=paragraph(c?(c.lastError?'上次备份失败：'+c.lastError:c.lastSuccess?'上次成功：'+new Date(c.lastSuccess).toLocaleString():'尚未备份'):'尚未登录');
+    statusEl.setAttribute('role','status');panel.append(statusEl);
+    if(!c) {
+      const email=input('email','邮箱'), pwd=input('password','备份账户密码'), pass=input('password','独立加密口令（至少12字符）');
+      panel.append(paragraph('首次使用请注册，完成邮箱验证后再登录。密码用于登录，加密口令用于保护备份；忘记加密口令将无法恢复。两个网站、电脑和手机均使用相同邮箱及加密口令。'),email,pwd,pass);
+      panel.append(button('注册账户',()=>perform(async()=>{
+        if(!email.value.trim()||pwd.value.length<8)throw new Error('请输入有效邮箱及至少8位账户密码');
+        await auth('signup',{email:email.value.trim(),password:pwd.value});
+        notice('注册请求已提交。请检查邮箱、完成验证，再返回登录。');
+      })),button('登录并设置加密',()=>perform(async()=>{
+        if(!email.value.trim()||!pwd.value||pass.value.length<12)throw new Error('请填写邮箱、账户密码及至少12字符的加密口令');
+        const s=normalizeSession(await auth('token?grant_type=password',{email:email.value.trim(),password:pwd.value}));
+        const next={session:s,key:await derive(pass.value,s.user.id),device:randomId(),enabled:false,lastSuccess:0,lastAttempt:0,lastError:''};
+        await verifyKey(next);await persist(next);pwd.value='';pass.value='';await render();
+      })));
+      return;
+    }
+    panel.append(paragraph('已登录：'+c.session.user.email));
+    const toggle=document.createElement('input');toggle.type='checkbox';toggle.checked=!!c.enabled;
+    const lab=document.createElement('label');lab.style.cssText='display:block;padding:10px 0';lab.append(toggle,document.createTextNode('  每日自动备份（网页/App保持运行或再次打开时）'));
+    toggle.onchange=()=>{const want=toggle.checked;if(busy){toggle.checked=!want;notice('备份任务进行中，请稍后修改');return;}
+      perform(async()=>{await lock(async()=>{const latest=await config();if(!latest)throw new Error('请重新登录');await persist({...latest,enabled:want});});notice(want?'自动备份已开启':'自动备份已关闭');}).then(()=>{if(want)runBackup();});
+    };
+    const target=document.createElement('div');
+    panel.append(lab,paragraph('每台设备最多保留5个成功版本、最长30天（至少保留最新一个）。单个压缩加密文件上限45MB。失败不会删除旧版本。'),
+      button('立即备份',()=>runBackup(true)),button('查看云端备份',()=>perform(()=>backupList(target))),
+      button('退出本机账户',()=>perform(async()=>{await lock(()=>store('delete'));current=null;await render();})),target);
+  }
+  async function open() {
+    if(panel)return;
+    const shade=document.createElement('div');shade.style.cssText='position:fixed;inset:0;z-index:2147483646;background:#0006;display:flex;align-items:center;justify-content:center;padding:14px;box-sizing:border-box';
+    panel=document.createElement('div');panel.style.cssText='width:min(460px,100%);max-height:85vh;overflow:auto;background:#fff7fa;color:#352330;border-radius:18px;padding:18px;box-sizing:border-box;font:15px/1.5 system-ui,sans-serif;box-shadow:0 10px 40px #0003';
+    shade.append(panel);document.body.append(shade);try{await render();}catch(e){panel.append(paragraph(readable(e)),button('关闭',()=>{shade.remove();panel=null;statusEl=null;}));}
+  }
+  function start(build) {
+    adapter=build;if(started)return;started=true;
+    // Only opt-in users are scheduled. Never navigate, reload, restore or touch chat state.
+    setTimeout(()=>runBackup(),30000);
+    setInterval(()=>runBackup(),300000);
+    window.addEventListener('online',()=>runBackup());
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)runBackup();});
+  }
+  window.AmoretBackup={open,start};
+})();
