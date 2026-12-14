@@ -6,6 +6,7 @@ import ContactSettingsView from '@/views/ContactSettingsView.vue'
 import ContactSpaceView from '@/views/ContactSpaceView.vue'
 import CardsView from '@/views/CardsView.vue'
 import SettingsView from '@/views/SettingsView.vue'
+import StorageView from '@/views/settings/StorageView.vue'
 import HomeCardSettingsView from '@/views/HomeCardSettingsView.vue'
 import AnniversaryView from '@/views/AnniversaryView.vue'
 import WorkspaceView from '@/views/WorkspaceView.vue'
@@ -59,7 +60,7 @@ const routes = [
   { path: '/theme', name: 'theme', component: () => import('@/views/ThemeView.vue') },
   { path: '/about', name: 'about', component: () => import('@/views/settings/AboutView.vue') },
   { path: '/help', name: 'help', component: () => import('@/views/settings/HelpView.vue') },
-  { path: '/storage', name: 'storage', component: () => import('@/views/settings/StorageView.vue') },
+  { path: '/storage', name: 'storage', component: StorageView },
   { path: '/settings/oss', name: 'oss-settings', component: () => import('@/views/settings/OssView.vue') },
   { path: '/home-card-settings', name: 'home-card-settings', component: HomeCardSettingsView },
   { path: '/workspace', name: 'workspace', component: WorkspaceView },

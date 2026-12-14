@@ -67,7 +67,13 @@
           <span class="ri-value">{{ ossValue }}</span>
           <AppIcon name="chevron-right" :size="16" color="var(--text-soft)" />
         </button>
-        <button class="row-item" @click="goStorage">
+        <button class="row-item" type="button" @click="openAmoretBackup">
+          <span class="ri-icon"><AppIcon name="cloud" :size="18" /></span>
+          <span class="ri-label">Amoret · 备份与同步</span>
+          <span class="spacer"></span>
+          <AppIcon name="chevron-right" :size="16" color="var(--text-soft)" />
+        </button>
+        <button class="row-item" type="button" @click="goStorage">
           <span class="ri-icon"><AppIcon name="archive" :size="18" /></span>
           <span class="ri-label">内存数据</span>
           <span class="spacer"></span>
@@ -240,8 +246,24 @@ function goHelp() {
 function goAbout() {
   router.push('/about')
 }
-function goStorage() {
-  router.push('/storage')
+async function goStorage() {
+  try {
+    await router.push('/storage')
+    if (router.currentRoute.value.name !== 'storage') {
+      toast.pushToast({ title: '未能打开内存数据', text: '请重试；也可直接打开备份与同步。' })
+    }
+  } catch (err) {
+    console.warn('[settings] storage navigation failed', err)
+    toast.pushToast({ title: '内存数据加载失败', text: '请在通话结束后重新打开网页。不会清除数据。' })
+  }
+}
+async function openAmoretBackup() {
+  try {
+    if (!window.AmoretBackup?.open) throw new Error('备份组件尚未加载')
+    await window.AmoretBackup.open()
+  } catch (err) {
+    toast.pushToast({ title: '备份入口暂不可用', text: err.message })
+  }
 }
 function goOss() {
   router.push('/settings/oss')

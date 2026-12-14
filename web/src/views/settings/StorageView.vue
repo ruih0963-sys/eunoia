@@ -179,7 +179,6 @@
 </template>
 
 <script setup>
-function openAmoretBackup() { window.AmoretBackup?.open() }
 
 import { ref, computed, onMounted } from 'vue'
 import AppHeader from '@/components/layout/AppHeader.vue'
@@ -201,6 +200,14 @@ import { confirmDialog } from '@/utils/dialog'
 import { useNotificationsStore } from '@/stores/notifications'
 
 const toast = useNotificationsStore()
+async function openAmoretBackup() {
+  try {
+    if (!window.AmoretBackup?.open) throw new Error('备份组件尚未加载')
+    await window.AmoretBackup.open()
+  } catch (err) {
+    toast.pushToast({ title: '备份入口暂不可用', text: err.message })
+  }
+}
 
 /* ─────────── 存储用量 ─────────── */
 const CAP = 512 * 1024 * 1024 // 展示用容量上限
