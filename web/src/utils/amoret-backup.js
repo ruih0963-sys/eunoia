@@ -120,6 +120,13 @@
     }
     return out;
   }
+  async function authorizeAccount(session, code) {
+    const rows=await (await request('/rest/v1/amoret_members?select=user_id&limit=1',{token:session.access_token})).json();
+    if(Array.isArray(rows)&&rows.some(x=>x.user_id===session.user.id))return;
+    if(!code.trim())throw new Error('首次登录需要 Amoret 一次性激活码。请填写激活码后再登录。');
+    const ok=await (await request('/rest/v1/rpc/amoret_activate',{method:'POST',token:session.access_token,body:{p_code:code.trim()}})).json();
+    if(ok!==true)throw new Error('激活码无效、已使用或已过期；请先确认邮箱。');
+  }
   async function verifyKey(c) {
     const name='keycheck-v1.amr', path=c.session.user.id+'/acheron/'+name;
     const rows=await list(c,'acheron',name);
@@ -219,8 +226,8 @@
     statusEl=paragraph(c?(c.lastError?'上次备份失败：'+c.lastError:c.lastSuccess?'上次成功：'+new Date(c.lastSuccess).toLocaleString():'尚未备份'):'尚未登录');
     statusEl.setAttribute('role','status');panel.append(statusEl);
     if(!c) {
-      const email=input('email','邮箱'), pwd=input('password','备份账户密码'), pass=input('password','独立加密口令（至少12字符）');
-      panel.append(paragraph('首次使用请注册，完成邮箱验证后再登录。密码用于登录，加密口令用于保护备份；忘记加密口令将无法恢复。两个网站、电脑和手机均使用相同邮箱及加密口令。'),email,pwd,pass);
+      const email=input('email','邮箱'), pwd=input('password','备份账户密码'), pass=input('password','独立加密口令（至少12字符）'), invite=input('password','一次性激活码（仅首次登录）');
+      panel.append(paragraph('首次使用请注册，完成邮箱验证后填写一次性激活码再登录。密码用于登录，加密口令用于保护备份；忘记加密口令将无法恢复。两个网站、电脑和手机均使用同一账号及加密口令，激活码只需使用一次。'),email,pwd,pass,invite);
       panel.append(button('注册账户',()=>perform(async()=>{
         if(!email.value.trim()||pwd.value.length<8)throw new Error('请输入有效邮箱及至少8位账户密码');
         await auth('signup',{email:email.value.trim(),password:pwd.value});
@@ -228,8 +235,9 @@
       })),button('登录并设置加密',()=>perform(async()=>{
         if(!email.value.trim()||!pwd.value||pass.value.length<12)throw new Error('请填写邮箱、账户密码及至少12字符的加密口令');
         const s=normalizeSession(await auth('token?grant_type=password',{email:email.value.trim(),password:pwd.value}));
+        await authorizeAccount(s,invite.value);
         const next={session:s,key:await derive(pass.value,s.user.id),device:randomId(),enabled:false,lastSuccess:0,lastAttempt:0,lastError:''};
-        await verifyKey(next);await persist(next);pwd.value='';pass.value='';await render();
+        await verifyKey(next);await persist(next);pwd.value='';pass.value='';invite.value='';await render();
       })));
       return;
     }
