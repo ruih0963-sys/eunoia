@@ -1051,6 +1051,11 @@ export async function restoreDbBytes(bytes) {
    main.js 不再 await 它——先渲染应用外壳/骨架屏，就绪后由 App.vue
    的 dbReady.then(...) 触发各 store 加载，白屏时间从「下载+init」总和
    缩短为「下载」一项（init 在后台与用户看骨架屏的时间重叠）。 */
+// Native auto-backup must not read a partially restored or reloading database.
+export function canAutoBackup() {
+  return !!state.raw && !state.importing && !state.inTx && !reloading
+}
+
 export const dbReady = initDb()
 
 export default db

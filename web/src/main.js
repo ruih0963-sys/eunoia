@@ -2,7 +2,7 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import router from './router'
 import App from './App.vue'
-import { dbReady } from './local/db'
+import { dbReady, canAutoBackup } from './local/db'
 import { startTicks } from './local/ticks'
 import './styles/theme.css'
 import './styles/animations.css'
@@ -75,4 +75,26 @@ if (isWebView()) {
       router.push(d.route).catch(() => {})
     }
   })
+}
+
+// Amoret: expose only the existing full-export format, on request from its local bridge.
+// No automatic upload, timer, download dialog or restore is triggered by the website.
+if (window.FeiyuBridge) {
+  window.__amoretBuildBackupBlob = async () => {
+    await dbReady
+    if (!canAutoBackup()) throw new Error('数据库尚未就绪或正在导入')
+    const [{ buildBackup, validateBackup }, { streamBackupChunks }] = await Promise.all([
+      import('./local/services/backup.service.js'), import('./utils/exportFile.js')
+    ])
+    if (!canAutoBackup()) throw new Error('数据库正在恢复，请稍后再试')
+    const data = buildBackup({ type: 'full' })
+    const error = validateBackup(data)
+    if (error) throw new Error(error)
+    if (!Array.isArray(data.tables.contacts) || !Array.isArray(data.tables.chat_messages)) {
+      throw new Error('全量备份缺少联系人或聊天数据表')
+    }
+    const parts = []
+    await streamBackupChunks(data, s => parts.push(s))
+    return new Blob(parts, { type: 'application/json' })
+  }
 }

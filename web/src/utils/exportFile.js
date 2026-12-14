@@ -30,7 +30,7 @@ async function writeChunks(str) {
 
 /* 把备份对象流式序列化为 JSON 片段，逐块通过 emit(str) 吐出，并在行间 yieldToMain 让出主线程。
    这样无论走原生分块落盘还是网页 Blob 累积，都不会一次性 JSON.stringify 几十 MB 巨对象阻塞 UI。 */
-async function streamBackupChunks(backup, emit) {
+export async function streamBackupChunks(backup, emit) {
   await emit(
     '{"app":' + JSON.stringify(backup.app) +
     ',"format":' + JSON.stringify(backup.format) +
