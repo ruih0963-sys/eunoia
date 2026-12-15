@@ -118,9 +118,10 @@ window.AmoretTextSyncPilot = Object.freeze({
       if(!canAutoBackup())throw Error('Database not ready')
       const c=db.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(id)
       if(!c||c.kind!=='person')throw Error('Select an existing single-person contact')
-      const conversation=JSON.stringify([c.id,c.created_at,c.kind])
-      if(expected&&expected.conversation!==conversation)throw Error('Contact changed')
-      const adapter=createAshveilTextAdapter({db,contactId:id,isReady:canAutoBackup,flush:flushNow,
+      const localScope=JSON.stringify([c.id,c.created_at,c.kind])
+      if(expected&&(expected.localScope||expected.conversation)!==localScope)throw Error('Contact changed')
+      const conversation=expected?.conversation||localScope
+      const adapter=createAshveilTextAdapter({db,contactId:id,canonicalConversation:conversation,isReady:canAutoBackup,flush:flushNow,
         onApplied:async(cid,messageId,op)=>{
           const store=useChatStore()
           if(op==='delete')store.remove(cid,messageId);
@@ -131,7 +132,25 @@ window.AmoretTextSyncPilot = Object.freeze({
       const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal})
       if(action==='mutate')return cycle.mutate(mutation.id,mutation.op,mutation.value)
       if(action==='mutateCard')return cycle.mutateCard(mutation.text,mutation.replacement)
-      if(action==='ensureEnrollment')return (await journal.read())?{existing:true}:cycle.enroll()
+      if(action==='ensureEnrollment'){
+        if(await journal.read())return {existing:true};
+        const verified=amoretVerifiedLegacy;
+        if(expected?.legacyMigration){
+          if(!verified||verified.conversation!==conversation||verified.localScope!==localScope||verified.contactId!==id)throw Error('Legacy migration not verified');
+          const {matchAshveilLegacy}=await import('./utils/amoret-auto-enroll.mjs');
+          const validate=()=>{
+            if(!canAutoBackup())return false;
+            const contact=db.prepare('SELECT * FROM contacts WHERE id=?').get(id);
+            const local=db.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(id);
+            const match=matchAshveilLegacy(contact,verified.remoteContact,local,verified.remoteRows);
+            return !!match&&JSON.stringify(match.pairs)===JSON.stringify(verified.pairs);
+          };
+          if(!validate())throw Error('Legacy history changed before enrollment');
+          await adapter.seedLegacy(verified.pairs,verified.remoteRows,validate);
+          if(!validate())throw Error('Legacy history changed during enrollment');
+        }else if(conversation!==localScope)throw Error('Canonical contact not verified');
+        return cycle.enroll();
+      }
       return action==='enroll'?cycle.enroll():cycle.tick()
     },{localOnly:action==='mutate'||action==='mutateCard'})
   }
@@ -139,6 +158,7 @@ window.AmoretTextSyncPilot = Object.freeze({
 
 import {createPilotController} from './utils/amoret-sync-controller.mjs'
 import syncDb from './local/db.js'
+let amoretVerifiedLegacy=null;
 function amoretContactScope(id) {
   if(!canAutoBackup())return null
   const c=syncDb.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(Number(id))
@@ -150,14 +170,25 @@ window.AmoretTextSyncAuto=createPilotController({
   prepare:async selection=>{
     const id=typeof selection==='object'?selection.contactId:selection;
     await dbReady
-    const conversation=amoretContactScope(id)
-    if(!conversation)throw Error('Select an existing restored contact')
+    const localScope=amoretContactScope(id)
+    if(!localScope)throw Error('Select an existing restored contact')
     return window.AmoretBackup.withSyncTransport(({userId})=>{
-      if(typeof selection==='object'&&(selection.userId!==userId||selection.conversation!==conversation))throw Error('自动同步联系人发生变化');
-      return {userId,conversation,contactId:Number(id)};
+      const old=window.AmoretTextSyncAuto?.configuration();
+      if(typeof selection!=='object'&&old&&old.userId===userId&&old.contactId===Number(id)&&(old.localScope||old.conversation)===localScope)
+        return {...old,localScope};
+      if(typeof selection==='object'){
+        if(selection.userId!==userId||(selection.localScope||selection.conversation)!==localScope)throw Error('自动同步联系人发生变化');
+        if(selection.legacyMigration){
+          const v=amoretVerifiedLegacy;
+          if(!v||v.localScope!==localScope||v.conversation!==selection.conversation||v.contactId!==Number(id))throw Error('旧会话映射未验证');
+          return {userId,conversation:v.conversation,localScope,contactId:Number(id),legacyMigration:true};
+        }
+        if(selection.conversation!==localScope)throw Error('自动同步联系人发生变化');
+      }
+      return {userId,conversation:localScope,localScope,contactId:Number(id)};
     })
   },
-  isCurrent:c=>amoretContactScope(c.contactId)===c.conversation,
+  isCurrent:c=>amoretContactScope(c.contactId)===(c.localScope||c.conversation),
   resolveReply:async(task,c)=>(await import('./local/services/chat.service.js')).resolveAmoretReply(task,c),
   run:(action,c)=>window.AmoretTextSyncPilot.run(action,c.contactId,c)
 })
@@ -210,16 +241,31 @@ window.AmoretFreshRestore={
 
 window.AmoretFreshRestore.matchScope=async payload=>{
   await dbReady;
+  amoretVerifiedLegacy=null;
   if(!canAutoBackup()||payload?.app!=='eunoia'||payload.scope?.type!=='full'||!Array.isArray(payload.tables?.contacts)||!Array.isArray(payload.tables?.chat_messages))return null;
-  const {sameMessageBaseline,ashveilBaseline}=await import('./utils/amoret-auto-enroll.mjs');
+  const {sameMessageBaseline,ashveilBaseline,matchAshveilLegacy}=await import('./utils/amoret-auto-enroll.mjs');
   const matches=[];
+  const localContacts=syncDb.prepare("SELECT * FROM contacts WHERE kind='person'").all();
   for(const c of payload.tables.contacts){
-    if(c.kind!=='person'||!Number.isSafeInteger(c.id)||amoretContactScope(c.id)!==JSON.stringify([c.id,c.created_at,c.kind]))continue;
-    const local=syncDb.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(c.id);
+    if(c.kind!=='person'||!Number.isSafeInteger(c.id)||!Number.isSafeInteger(c.created_at)||c.created_at<=0)continue;
     const remote=payload.tables.chat_messages.filter(m=>m.contact_id===c.id);
-    if(sameMessageBaseline(local,remote,ashveilBaseline))matches.push({contactId:c.id,conversation:amoretContactScope(c.id)});
+    for(const localContact of localContacts){
+      if(localContact.name!==c.name)continue;
+      const local=syncDb.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(localContact.id);
+      const localScope=amoretContactScope(localContact.id),conversation=JSON.stringify([c.id,c.created_at,c.kind]);
+      if(localScope===conversation&&sameMessageBaseline(local,remote,ashveilBaseline)){
+        matches.push({contactId:localContact.id,localScope,conversation});continue;
+      }
+      const legacy=matchAshveilLegacy(localContact,c,local,remote);
+      if(legacy)matches.push({...legacy,legacyMigration:true,remoteContact:c,remoteRows:remote});
+    }
   }
-  return matches.length===1?matches[0]:null;
+  const nonempty=matches.filter(m=>syncDb.prepare('SELECT id FROM chat_messages WHERE contact_id=? LIMIT 1').get(m.contactId));
+  const eligible=nonempty.length?nonempty:matches;
+  if(eligible.length!==1)return null;
+  const match=eligible[0];
+  if(match.legacyMigration)amoretVerifiedLegacy=match;
+  return {contactId:match.contactId,localScope:match.localScope,conversation:match.conversation,legacyMigration:!!match.legacyMigration};
 };
 
 window.AmoretSyncCardChange=async(id,replacement=null)=>{
