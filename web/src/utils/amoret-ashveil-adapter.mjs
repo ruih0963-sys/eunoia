@@ -108,7 +108,7 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
     }
     check();return result;
   }
-  async function apply(event){
+  async function apply(event,{deferFlush=false}={}){
     await verifyTextEvent(SITE,event);
     if(event.conversation!==conversation||!['me','contact'].includes(event.sender)||
       event.time%1000!==0||!/^\d+$/.test(event.sourceId)||
@@ -142,9 +142,21 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
         .run(event.messageId,contactId,id,localKey);
       return {localKey,inserted,id};
     })();
-    if(!await flush())throw Error('Local SQLite flush failed');
-    try{await onApplied(contactId,result.id);}catch(e){console.warn('[amoret sync UI]',e);}
+    if(!deferFlush){
+      if(!await flush())throw Error('Local SQLite flush failed');
+      try{await onApplied(contactId,result.id);}catch(e){console.warn('[amoret sync UI]',e);}
+    }
     return result;
+  }
+  async function applyMany(events){
+    if(!Array.isArray(events)||!events.length||events.length>20)throw Error('Invalid receive batch');
+    const results=[];
+    for(const event of events)results.push(await apply(event,{deferFlush:true}));
+    // Persist all mappings and rows before permitting the journal to advance.
+    // On failure the same events are retried by stable message ID.
+    if(!await flush())throw Error('Local SQLite batch flush failed');
+    try{await onApplied(contactId,results.at(-1).id);}catch(e){console.warn('[amoret sync UI]',e);}
+    return results;
   }
   async function applyMutation(event){
     await verifyMutation(SITE,event);
@@ -229,5 +241,5 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
     }
     if(!await flush())throw Error('Local profile flush failed');
   }
-  return Object.freeze({snapshot,apply,applyMutation,seedLegacy,restoreCheckpoint,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
+  return Object.freeze({snapshot,apply,applyMany,applyMutation,seedLegacy,restoreCheckpoint,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
 }
