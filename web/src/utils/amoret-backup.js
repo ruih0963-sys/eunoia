@@ -276,7 +276,10 @@
       const {createSyncTransport}=await import('./amoret-sync-transport.mjs');
       const transport=createSyncTransport({site:SITE,userId:c.session.user.id,key:c.key,
         request:(path,options={})=>request(path,{...options,token:c.session.access_token,timeout:30000})});
-      return fn({transport,userId:c.session.user.id,site:SITE});
+      const {createReplyClaims}=await import('./amoret-reply-claims.mjs');
+      const claims=createReplyClaims({site:SITE,device:c.device,
+        request:(path,options={})=>request(path,{...options,token:c.session.access_token,timeout:30000})});
+      return fn({transport,claims,userId:c.session.user.id,site:SITE});
     });
   }
   window.AmoretBackup={open,start,withSyncTransport};
