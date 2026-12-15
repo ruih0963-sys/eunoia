@@ -420,7 +420,7 @@ function scheduleReply(dbRef, contactId, collectSourceId = null) {
     const m=d.prepare('SELECT id,sender,text,created_at,contact_id FROM chat_messages WHERE id=?').get(collectSourceId);
     return !!c&&JSON.stringify([c.id,c.created_at,c.kind])===scope&&!!m&&m.contact_id===source.contact_id&&m.sender===source.sender&&m.text===source.text&&m.created_at===source.created_at;
   };
-  controller.reply(identity,()=>scheduleReplyLocal(d,contactId,collectSourceId),valid)
+  controller.queueReply(identity,{id:String(source.id),time:source.created_at*1000},()=>scheduleReplyLocal(d,contactId,collectSourceId),valid)
     .catch(e=>{console.warn('[amoret reply guard]',e); notification.broadcast('typing',{contactId,typing:false});});
 }
 
@@ -1737,3 +1737,16 @@ export {
   upgradePseudoVoices,
   upgradeAllPseudoVoices,
 };
+
+// Revalidate the original locally sent message before recovering an offline reply.
+export async function resolveAmoretReply(task,c) {
+  const {claimKey}=await import('../../utils/amoret-reply-claims.mjs');
+  const id=Number(task.source.id), contactId=Number(c.contactId);
+  const read=()=>db.prepare('SELECT id,contact_id,sender,content_type,text,created_at,quote_id,recalled FROM chat_messages WHERE id=?').get(id);
+  const source=read();
+  if(!source||source.contact_id!==contactId||source.sender!=='me'||source.content_type!=='text'||source.quote_id!=null||source.recalled||source.created_at*1000!==task.source.time)return null;
+  const identity=[c.conversation,String(id),task.source.time,source.sender,source.text];
+  if(await claimKey('reply',identity)!==task.claimKey)return null;
+  return {valid:()=>{const m=read();return !!m&&m.contact_id===contactId&&m.sender==='me'&&!m.recalled&&m.quote_id==null&&m.text===source.text&&m.created_at===source.created_at;},
+    run:()=>scheduleReplyLocal(db,contactId,id)};
+}
