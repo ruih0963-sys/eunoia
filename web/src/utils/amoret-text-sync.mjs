@@ -11,7 +11,7 @@ export function assertTextEvent(p) {
       typeof p.conversation !== 'string' || !p.conversation || p.conversation.length > 300 ||
       typeof p.sender !== 'string' || !p.sender || p.sender.length > 300 ||
       typeof p.text !== 'string' || !p.text.trim() || p.text.length > 200000 ||
-      !Number.isSafeInteger(p.time) || p.time < 0 ||
+      !Number.isSafeInteger(p.time) || p.time < 0 || p.time > 8640000000000000 ||
       typeof p.sourceId !== 'string' || !p.sourceId || p.sourceId.length > 100)
     throw Error('Invalid text sync event');
   return p;
@@ -29,8 +29,19 @@ export async function verifyTextEvent(site,p) {
 }
 // journal.read/write must be durable and scoped to account, site and installation.
 // Caller must serialize cycles. Source adapter returns localKey, event, remote.
-export function createTextSyncCycle({site,transport,adapter,journal}) {
+export function createTextSyncCycle({site,conversation,transport,adapter,journal}) {
+  if(typeof conversation!=='string'||!conversation||conversation.length>300)throw Error('Invalid conversation scope');
   let running=false;
+  async function snapshot(){
+    const rows=await adapter.snapshot();
+    const keys=new Set();
+    for(const row of rows){
+      if(typeof row.localKey!=='string'||!row.localKey||keys.has(row.localKey))throw Error('Ambiguous local message identity');
+      if(row.event.conversation!==conversation)throw Error('Conversation scope mismatch');
+      keys.add(row.localKey);
+    }
+    return rows;
+  }
   async function exclusive(fn) {
     if(running) throw Error('Sync cycle already running');
     running=true;
@@ -39,7 +50,7 @@ export function createTextSyncCycle({site,transport,adapter,journal}) {
   async function enroll() {
     return exclusive(async()=>{
       if(await journal.read()) throw Error('Already enrolled');
-      const rows=await adapter.snapshot();
+      const rows=await snapshot();
       const seen=Object.fromEntries(rows.map(r=>[r.localKey,true]));
       await journal.write({version:1,seen,cursor:0,outbox:[]});
       return {baseline:rows.length};
@@ -49,7 +60,7 @@ export function createTextSyncCycle({site,transport,adapter,journal}) {
     return exclusive(async()=>{
       let state=await journal.read();
       if(!state || state.version!==1) throw Error('Enroll before syncing');
-      const rows=await adapter.snapshot();
+      const rows=await snapshot();
       const seen={...state.seen}, outbox=[...state.outbox];
       for(const row of rows) {
         if(Object.hasOwn(seen,row.localKey)) continue;
@@ -65,11 +76,17 @@ export function createTextSyncCycle({site,transport,adapter,journal}) {
         await journal.write(state);
         sent++;
       }
-      // Bound work per cycle. Unknown conversation stops without advancing its cursor.
+      // Each conversation has a separate journal/cursor. Other conversations are ignored
+      // here, never consumed on behalf of their own journal.
       for(let page=0;page<5;page++) {
         const result=await transport.pull(state.cursor);
         for(const entry of result.events) {
           const event=await verifyTextEvent(site,entry.payload);
+          if(event.conversation!==conversation){
+            state={...state,cursor:entry.seq};
+            await journal.write(state);
+            continue;
+          }
           const applied=await adapter.apply(event);
           if(!applied || typeof applied.localKey!=='string')
             throw Error('Remote message not durably applied');
