@@ -155,3 +155,9 @@ window.AmoretTextSyncAuto=createPilotController({
   run:(action,c)=>window.AmoretTextSyncPilot.run(action,c.contactId,c)
 })
 dbReady.then(()=>window.AmoretTextSyncAuto.resume()).catch(e=>console.warn('[amoret auto sync]',e))
+
+window.AmoretSyncContacts=async()=>{
+  await dbReady;
+  if(!canAutoBackup())throw Error('聊天数据库尚未准备好');
+  return syncDb.prepare("SELECT id,name FROM contacts WHERE kind='person' AND created_at>0 ORDER BY name,id").all();
+};
