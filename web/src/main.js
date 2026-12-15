@@ -126,7 +126,7 @@ window.AmoretTextSyncPilot = Object.freeze({
         }
       })
       const journal=createSyncJournal({userId,site,conversation})
-      const cycle=createTextSyncCycle({site,transport,adapter,journal})
+      const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal})
       return action==='enroll'?cycle.enroll():cycle.tick()
     })
   }
