@@ -143,6 +143,29 @@
   }
   function snapshots(rows) {return rows.filter(x=>/^\d{13}-[a-f0-9]{32}-[a-f0-9]{32}\.amr$/.test(x.name)).sort((a,b)=>b.name.localeCompare(a.name));}
   const randomId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+  // Automatic restore is restricted to the site's verified fresh-install adapter.
+  // It never falls back to the normal overwrite importer on an existing device.
+  async function firstRestore(){
+    if(!window.AmoretFreshRestore)return {state:'adapter-not-ready'};
+    const {recoverFirstLogin}=await import('./amoret-first-restore.mjs');
+    return lock(async()=>{
+      const c=await refresh(await config());
+      const siteAdapter=window.AmoretFreshRestore;
+      const result=await recoverFirstLogin({
+        eligible:()=>siteAdapter.eligible(),alreadyDone:async()=>!!(await config())?.firstRestore,
+        loadLatest:async()=>{
+          const row=snapshots(await list(c))[0];if(!row)return null;
+          const path=c.session.user.id+'/'+SITE+'/'+row.name;
+          const blob=await unseal(await download(c,path),c.key,path);
+          if(blob.size>100*1024*1024)throw Error('备份过大，需手动恢复');
+          return {name:row.name,payload:JSON.parse((await blob.text()).replace(/^\uFEFF/,''))};
+        },
+        validate:p=>siteAdapter.validate(p),restore:(p,guard)=>siteAdapter.restore(p,guard),
+        markDone:async name=>{const latest=await config();if(latest?.session.user.id!==c.session.user.id)throw Error('账户已变化');await persist({...latest,firstRestore:name});}
+      });
+      return result;
+    });
+  }
   async function runBackup(manual=false) {
     if(busy || !adapter) return;
     busy=true;
@@ -238,6 +261,7 @@
         await authorizeAccount(s,invite.value);
         const next={session:s,key:await derive(pass.value,s.user.id),device:randomId(),enabled:false,lastSuccess:0,lastAttempt:0,lastError:''};
         await verifyKey(next);await persist(next);pwd.value='';pass.value='';invite.value='';await render();
+        try{const r=await firstRestore();if(r.state==='restored'){notice('历史记录已自动恢复');window.AmoretFreshRestore?.afterRestore?.();}else if(r.state==='existing-local-data'||r.state==='local-changed')notice('本机已有数据，已保留原记录，不自动覆盖。');}catch(e){notice('自动恢复未完成：'+readable(e));}
       })));
       return;
     }
@@ -324,5 +348,5 @@
       return fn({transport,claims,userId:c.session.user.id,site:SITE});
     });
   }
-  window.AmoretBackup={open,start,withSyncTransport};
+  window.AmoretBackup={open,start,withSyncTransport,firstRestore};
 })();
