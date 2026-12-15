@@ -121,7 +121,7 @@ try{
  assert.deepEqual(await action(b,'ensureEnrollment'),{baseline:1});
  await a.evaluate(()=>window.AmoretBackup.open());
  await a.getByText('双设备同步（试验版）',{exact:true}).waitFor({timeout:15000});
- await a.getByRole('button',{name:'关闭',exact:true}).click();
+ await a.locator('#amoret-backup-panel').getByRole('button',{name:'关闭',exact:true}).click();
  const idA=await add(a,'phone message');
  await add(b,'desktop message');
  cloudUnavailable=true;
