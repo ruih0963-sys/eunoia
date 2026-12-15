@@ -66,6 +66,8 @@ function makeDevice(){
  const raw=new DatabaseSync(':memory:');
  raw.exec(`CREATE TABLE contacts(id INTEGER PRIMARY KEY,kind TEXT,created_at INTEGER);
  INSERT INTO contacts VALUES(1,'person',123);
+ CREATE TABLE cards(id INTEGER PRIMARY KEY,category TEXT,scope TEXT,owner_contact_id INTEGER,content TEXT,asset_path TEXT,group_id INTEGER,blocked INTEGER DEFAULT 0,weight REAL,created_at INTEGER);
+ CREATE TABLE favorites(id INTEGER PRIMARY KEY,message_id INTEGER,contact_id INTEGER,sender TEXT,content_type TEXT,text TEXT,asset_path TEXT,quote_text TEXT,quote_image TEXT,created_at INTEGER,fav_by TEXT);
  CREATE TABLE chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,contact_id INTEGER,sender TEXT,
  content_type TEXT DEFAULT 'text',text TEXT,asset_path TEXT,duration INTEGER,card_id INTEGER,author_member_id INTEGER,
  quote_id INTEGER,quote_text TEXT DEFAULT '',quote_image TEXT DEFAULT '',recalled INTEGER DEFAULT 0,
@@ -97,4 +99,44 @@ test('Ashveil: real SQLite card, sticker and bounded audio exchange without card
  const got=b.db.prepare("SELECT content_type,text,asset_path,duration,card_id FROM chat_messages WHERE sender='contact' ORDER BY id").all();
  assert.equal(got.length,3);assert.equal(got[0].content_type,'card');assert.equal(got[0].text,'文字字卡');assert.equal(got[0].card_id,null);
  assert.equal(got[1].asset_path,asset);assert.equal(got[2].asset_path,audio);assert.equal(got[2].duration,2);
+});
+
+import {makeMutation} from './amoret-sync-mutations.mjs';
+test('Mutations: edit, favorite, delete and terminal tombstone against old append replay',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice(),ja=journal(),jb=journal();
+ const cycle=(d,j)=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:j});
+ const ac=cycle(a,ja),bc=cycle(b,jb);await ac.enroll();await bc.enroll();
+ a.send('原始文字');await ac.tick();await bc.tick();
+ const row=(await a.adapter.snapshot()).find(x=>x.event.text==='原始文字');
+ const localId=row.event.sourceId;
+ await ac.mutate(localId,'edit','编辑文字');await ac.tick();await bc.tick();
+ assert.ok(b.texts().includes('编辑文字'));assert.ok(!b.texts().includes('原始文字'));
+ await ac.mutate(localId,'favorite',true);await ac.tick();await bc.tick();
+ assert.equal(b.db.prepare("SELECT count(*) AS n FROM favorites WHERE text='编辑文字'").get().n,1);
+ await ac.mutate(localId,'delete',null);await ac.tick();await bc.tick();
+ assert.ok(!b.texts().includes('编辑文字'));
+ await net.transport().publish(await net.transport().prepare(row.event));
+ await ac.tick();await bc.tick();assert.ok(!b.texts().includes('原始文字'));assert.ok(!b.texts().includes('编辑文字'));
+});
+test('Quote previews and additive library cards are transferred without duplicate insert',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice(),ja=journal(),jb=journal();
+ const cycle=(d,j)=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:j});
+ const ac=cycle(a,ja),bc=cycle(b,jb);await ac.enroll();await bc.enroll();
+ a.db.prepare("INSERT INTO chat_messages(contact_id,sender,text,created_at,quote_id,quote_text) VALUES(1,'me','引用回复',3,1,'旧消息')").run();a.db.prepare("INSERT INTO cards(category,scope,owner_contact_id,content) VALUES('main','contact',1,'新增字卡')").run();
+ await ac.tick();await bc.tick();await bc.tick();
+ assert.equal(b.db.prepare("SELECT quote_text FROM chat_messages WHERE text='引用回复'").get().quote_text,'旧消息');assert.equal(b.db.prepare("SELECT count(*) AS n FROM cards WHERE content='新增字卡'").get().n,1);
+ assert.equal(net.rows.length,2);
+});
+
+test('Ashveil recall clears source and remains terminal against an edit',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice();
+ const ac=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:a.adapter,journal:journal()});
+ const bc=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:b.adapter,journal:journal()});
+ await ac.enroll();await bc.enroll();a.send('待撤回');await ac.tick();await bc.tick();
+ const row=(await a.adapter.snapshot()).find(x=>x.event.text==='待撤回');
+ await ac.mutate(row.event.sourceId,'recall',null);await ac.tick();await bc.tick();
+ const rec=b.db.prepare('SELECT text,recalled FROM chat_messages WHERE id=2').get();assert.equal(rec.text,'');assert.equal(rec.recalled,1);
+ const event=await makeMutation({site,base:row.event,target:row.event.messageId,op:'edit',value:'不应复活'});
+ await net.transport().publish(await net.transport().prepare(event));await bc.tick();
+ assert.equal(b.db.prepare('SELECT text FROM chat_messages WHERE id=2').get().text,'');
 });
