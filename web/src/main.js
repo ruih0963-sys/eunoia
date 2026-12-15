@@ -173,3 +173,32 @@ window.AmoretSyncMutate=async(id,op,value)=>{
  if(result.queued)window.AmoretTextSyncAuto.syncNow();
  return !!result.queued;
 };
+
+/* First-login recovery: full validated backup only, same-page pristine database only.
+ * Never merge automatically into an established installation. */
+window.AmoretFreshRestore={
+  async eligible(){
+    await dbReady;
+    return (await import('./local/db.js')).freshRestoreGuard();
+  },
+  async validate(p){
+    const {validateBackupFile}=await import('./local/api.js');
+    return p?.app==='eunoia'&&p.scope?.type==='full'&&Array.isArray(p.tables?.contacts)&&p.tables.contacts.length>0&&Array.isArray(p.tables?.chat_messages)&&!validateBackupFile(p);
+  },
+  async restore(p,guard){
+    const {freshRestoreGuard,consumeFreshRestoreGuard,flushNow}=await import('./local/db.js');
+    const {importBackup}=await import('./local/api.js');
+    const {stopTicks,startTicks}=await import('./local/ticks.js');
+    if(guard!=='confirmed-pristine-v1'||freshRestoreGuard()!==guard)throw Error('本机数据发生变化，已取消自动恢复');
+    // Stop autonomous local writers during the import; the login panel already blocks ordinary clicks.
+    stopTicks();
+    try{
+      if(!consumeFreshRestoreGuard())throw Error('本机数据发生变化');
+      if(!await flushNow())throw Error('无法保存导入前本机状态');
+      const result=await importBackup(p,'overwrite');
+      if(!result?.ok)throw Error('历史数据恢复失败');
+      return {ok:true};
+    }catch(e){startTicks();throw e;}
+  },
+  afterRestore(){location.reload();}
+};
