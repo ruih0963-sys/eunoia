@@ -20,7 +20,7 @@ function describe(m){
 const key=(conversation,id,time,sender)=>JSON.stringify([conversation,String(id),time,sender]);
 // Numeric SQLite ids are installation-local. Only an explicit restored contact
 // (same id + created_at) is eligible. Global ids live in a separate mapping table.
-export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=()=>{}}) {
+export function createAshveilTextAdapter({db,contactId,canonicalConversation=null,isReady,flush,onApplied=()=>{}}) {
   if(!Number.isSafeInteger(contactId)||contactId<=0)throw Error('Invalid contact');
   function contact(){
     if(!isReady())throw Error('Database not ready / importing');
@@ -30,26 +30,60 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
     return c;
   }
   const initial=contact();
-  const conversation=JSON.stringify([initial.id,initial.created_at,initial.kind]);
-  function check(){const c=contact();if(JSON.stringify([c.id,c.created_at,c.kind])!==conversation)throw Error('Contact identity changed');}
+  const localScope=JSON.stringify([initial.id,initial.created_at,initial.kind]);
+  const conversation=canonicalConversation||localScope;
+  function check(){const c=contact();if(JSON.stringify([c.id,c.created_at,c.kind])!==localScope)throw Error('Contact identity changed');}
   db.exec(`CREATE TABLE IF NOT EXISTS amoret_text_sync_map (
     message_id TEXT PRIMARY KEY,
     contact_id INTEGER NOT NULL,
     local_id INTEGER NOT NULL UNIQUE,
     local_key TEXT NOT NULL
   )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS amoret_legacy_source_ids (
+    local_id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, source_id INTEGER NOT NULL
+  )`);
+  async function seedLegacy(pairs,remoteRows,validate){
+    check();
+    const remote=new Map(remoteRows.map(m=>[m.id,m]));
+    const planned=[];
+    for(const pair of pairs){
+      const m=remote.get(pair.remoteId);
+      if(!m)throw Error('Legacy source missing');
+      const d=describe(m);
+      if(!d||!['me','contact'].includes(m.sender)||m.recalled||m.author_member_id!=null||m.quote_image)continue;
+      const time=m.created_at*1000;
+      const p=await makeTextEvent({site:SITE,conversation,sender:m.sender,...d,time,sourceId:String(m.id)});
+      planned.push({localId:pair.localId,sourceId:m.id,messageId:p.messageId,localKey:key(conversation,pair.localId,time,m.sender)});
+    }
+    check();
+    if(!validate())throw Error('History changed during migration');
+    db.transaction(()=>{
+      for(const p of planned){
+        const existing=db.prepare('SELECT * FROM amoret_text_sync_map WHERE local_id=? OR message_id=?').all(p.localId,p.messageId);
+        if(existing.some(m=>m.contact_id!==contactId||m.local_id!==p.localId||m.message_id!==p.messageId||m.local_key!==p.localKey))throw Error('Existing message mapping conflict');
+        const alias=db.prepare('SELECT * FROM amoret_legacy_source_ids WHERE local_id=?').get(p.localId);
+        if(alias&&(alias.conversation!==conversation||alias.source_id!==p.sourceId))throw Error('Existing legacy mapping conflict');
+        db.prepare('INSERT OR IGNORE INTO amoret_text_sync_map(message_id,contact_id,local_id,local_key) VALUES(?,?,?,?)').run(p.messageId,contactId,p.localId,p.localKey);
+        db.prepare('INSERT OR IGNORE INTO amoret_legacy_source_ids(local_id,conversation,source_id) VALUES(?,?,?)').run(p.localId,conversation,p.sourceId);
+      }
+    })();
+    if(!await flush())throw Error('Legacy mapping flush failed');
+    return planned.length;
+  }
   async function snapshot(){
     check();
-    const rows=db.prepare(`SELECT m.id,m.sender,m.text,m.content_type,m.asset_path,m.duration,m.quote_text,m.created_at,s.message_id AS sync_id
-      FROM chat_messages m LEFT JOIN amoret_text_sync_map s ON s.local_id=m.id
+    const rows=db.prepare(`SELECT m.id,m.sender,m.text,m.content_type,m.asset_path,m.duration,m.quote_text,m.created_at,s.message_id AS sync_id,l.source_id AS legacy_id,l.conversation AS legacy_scope,s.local_key AS mapped_key,s.contact_id AS mapped_contact
+      FROM chat_messages m LEFT JOIN amoret_text_sync_map s ON s.local_id=m.id LEFT JOIN amoret_legacy_source_ids l ON l.local_id=m.id
       WHERE m.contact_id=? AND ${WHERE} ORDER BY m.id`).all(contactId);
     const result=[];
     for(const m of rows){
       const data=describe(m);if(!data)continue;
       const time=m.created_at*1000;
       if(!Number.isSafeInteger(time)||time<0)continue;
-      result.push({localKey:key(conversation,m.id,time,m.sender),remote:!!m.sync_id,originId:m.sync_id||undefined,
-        event:await makeTextEvent({site:SITE,conversation,sender:m.sender,...data,time,sourceId:String(m.id)})});
+      const localKey=key(conversation,m.id,time,m.sender);
+      if((m.sync_id&&(m.mapped_contact!==contactId||m.mapped_key!==localKey))||(m.legacy_id!=null&&m.legacy_scope!==conversation))throw Error('Stale local message mapping');
+      result.push({localKey,localSourceId:String(m.id),remote:!!m.sync_id,originId:m.sync_id||undefined,
+        event:await makeTextEvent({site:SITE,conversation,sender:m.sender,...data,time,sourceId:String(m.legacy_id??m.id)})});
     }
     check();return result;
   }
@@ -174,5 +208,5 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
     }
     if(!await flush())throw Error('Local profile flush failed');
   }
-  return Object.freeze({snapshot,apply,applyMutation,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
+  return Object.freeze({snapshot,apply,applyMutation,seedLegacy,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
 }
