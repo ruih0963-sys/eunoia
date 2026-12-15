@@ -222,7 +222,7 @@
     panel.replaceChildren();
     const h=document.createElement('h3');h.textContent=NAME+' · 备份与同步';h.style.margin='0 0 10px';
     panel.append(h,button('关闭',()=>{if(panel){panel.parentElement.remove();panel=null;statusEl=null;}}),
-      paragraph('云端仅保存加密备份。两端使用同一账户、同一加密口令即可下载恢复文件。此版本不自动合并或覆盖聊天记录。'));
+      paragraph('云端保存加密备份与明确开启的同步事件。两端使用同一账户、同一加密口令。备份恢复与增量同步相互独立。'));
     statusEl=paragraph(c?(c.lastError?'上次备份失败：'+c.lastError:c.lastSuccess?'上次成功：'+new Date(c.lastSuccess).toLocaleString():'尚未备份'):'尚未登录');
     statusEl.setAttribute('role','status');panel.append(statusEl);
     if(!c) {
@@ -247,10 +247,52 @@
     toggle.onchange=()=>{const want=toggle.checked;if(busy){toggle.checked=!want;notice('备份任务进行中，请稍后修改');return;}
       perform(async()=>{await lock(async()=>{const latest=await config();if(!latest)throw new Error('请重新登录');await persist({...latest,enabled:want});});notice(want?'自动备份已开启':'自动备份已关闭');}).then(()=>{if(want)runBackup();});
     };
+    const syncBox=document.createElement('section');
+    syncBox.style.cssText='border-top:1px solid #d7b0c3;margin-top:12px;padding-top:12px';
+    const syncTitle=document.createElement('h4');syncTitle.textContent='双设备同步（试验版）';syncBox.append(syncTitle);
+    syncBox.append(paragraph('两端先从同一份备份恢复，再分别开启同步。仅同步开启后的受支持消息，不会自动覆盖历史。回复协调异常时不会自动重复生成。'));
+    const syncStatus=paragraph('读取同步状态…');syncStatus.setAttribute('role','status');syncBox.append(syncStatus);
+    const selection=document.createElement('select');selection.style.cssText='width:100%;padding:8px;margin:6px 0;border:1px solid #d7b0c3;border-radius:8px;background:#fff;color:#352330';
+    let selectedReady=SITE==='acheron';
+    if(SITE==='ashveil'){
+      const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent='选择已恢复的单聊联系人';selection.append(placeholder);syncBox.append(selection);
+      try{
+        const choices=await window.AmoretSyncContacts?.()||[];
+        for(const item of choices){const option=document.createElement('option');option.value=String(item.id);option.textContent=item.name||'联系人 '+item.id;selection.append(option);}
+        selection.onchange=()=>{selectedReady=!!selection.value;updateSync();};
+      }catch(e){syncStatus.textContent=readable(e);}
+    }
+    const ctl=()=>window.AmoretTextSyncAuto;
+    const syncAction=async fn=>{try{if(!ctl())throw Error('同步模块尚未准备好');await fn(ctl());}catch(e){notice(readable(e));}finally{updateSync();}};
+    const enableBtn=button('开启自动同步',()=>syncAction(async x=>{
+      if(!selectedReady&&!x.configuration())throw Error('请选择联系人');
+      const previous=x.configuration();
+      if(!previous&&!confirm('确认手机和电脑已从同一份备份恢复？此试验版不会自动合并旧记录。'))return;
+      await x.start(SITE==='ashveil'?Number(previous?.contactId||selection.value):undefined);
+    }));
+    const pauseBtn=button('暂停同步',()=>syncAction(x=>x.pause()));
+    const nowBtn=button('立即同步',()=>syncAction(x=>x.syncNow()));
+    const offBtn=button('关闭同步',()=>syncAction(x=>{
+      if(confirm('关闭后，本机将恢复独立聊天；未同步内容与回复任务不会被删除。确认关闭？'))x.disable();
+    }));
+    syncBox.append(enableBtn,pauseBtn,nowBtn,offBtn,paragraph('支持普通文字、部分字卡和小型内嵌媒体。引用、撤回、收藏、群聊及大文件尚未同步。'));
+    function updateSync(){
+      try{
+        const x=ctl();if(!x){syncStatus.textContent='同步模块正在加载';enableBtn.disabled=true;return;}
+        const st=x.status(),cfg=x.configuration();
+        const names={off:'未运行',ready:'已启用',syncing:'正在同步',offline:'离线，等待联网',retry:'暂时失败，自动重试'};
+        syncStatus.textContent=(cfg?.paused?'已暂停':names[st.state]||st.state)+(st.lastSuccess?' · 上次成功 '+new Date(st.lastSuccess).toLocaleTimeString():'')+
+          ' · 待回复 '+st.replies.pending+' · 待核对 '+st.replies.uncertain+(st.error?' · '+st.error:'');
+        enableBtn.textContent=cfg?'恢复自动同步':'开启自动同步';enableBtn.disabled=st.enabled||(!selectedReady&&!cfg);pauseBtn.disabled=!st.enabled;nowBtn.disabled=!st.enabled||st.busy;offBtn.disabled=!cfg;
+        if(SITE==='ashveil'){selection.disabled=!!cfg;if(cfg)selection.value=String(cfg.contactId);}
+      }catch(e){syncStatus.textContent=readable(e);enableBtn.disabled=true;}
+    }
+    panel.append(syncBox);updateSync();
+    const syncTimer=setInterval(()=>{if(!syncBox.isConnected){clearInterval(syncTimer);return;}updateSync();},1000);
     const target=document.createElement('div');
     panel.append(lab,paragraph('每台设备最多保留5个成功版本、最长30天（至少保留最新一个）。单个压缩加密文件上限45MB。失败不会删除旧版本。'),
       button('立即备份',()=>runBackup(true)),button('查看云端备份',()=>perform(()=>backupList(target))),
-      button('退出本机账户',()=>perform(async()=>{await lock(()=>store('delete'));current=null;await render();})),target);
+      button('退出本机账户',()=>perform(async()=>{window.AmoretTextSyncAuto?.pause();await lock(()=>store('delete'));current=null;await render();})),target);
   }
   async function open() {
     if(panel)return;
