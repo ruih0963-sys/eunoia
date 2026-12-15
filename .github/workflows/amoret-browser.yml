@@ -1,7 +1,7 @@
 name: Amoret browser integration and release gate
 on:
   push:
-    branches: [amoret-sync, amoret-history-repair]
+    branches: [amoret-sync, amoret-history-repair, amoret-reply-hotfix]
   workflow_dispatch:
 permissions:
   contents: read
