@@ -261,7 +261,7 @@ window.AmoretFreshRestore={
     try{
       if(!consumeFreshRestoreGuard())throw Error('本机数据发生变化');
       if(!await flushNow())throw Error('无法保存导入前本机状态');
-      const result=await importBackup(p,'overwrite');
+      const result=await importBackup(p,'overwrite',null,{pristineRestore:true});
       if(!result?.ok)throw Error('历史数据恢复失败');
       return {ok:true};
     }catch(e){startTicks();throw e;}
