@@ -151,6 +151,7 @@ window.AmoretTextSyncAuto=createPilotController({
     return window.AmoretBackup.withSyncTransport(({userId})=>({userId,conversation,contactId:Number(id)}))
   },
   isCurrent:c=>amoretContactScope(c.contactId)===c.conversation,
+  resolveReply:async(task,c)=>(await import('./local/services/chat.service.js')).resolveAmoretReply(task,c),
   run:(action,c)=>window.AmoretTextSyncPilot.run(action,c.contactId,c)
 })
 dbReady.then(()=>window.AmoretTextSyncAuto.resume()).catch(e=>console.warn('[amoret auto sync]',e))
