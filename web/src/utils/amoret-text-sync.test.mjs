@@ -64,8 +64,10 @@ import {createAshveilTextAdapter} from './amoret-ashveil-adapter.mjs';
 const site='ashveil',conversation=JSON.stringify([1,123,'person']);
 function makeDevice(){
  const raw=new DatabaseSync(':memory:');
- raw.exec(`CREATE TABLE contacts(id INTEGER PRIMARY KEY,kind TEXT,created_at INTEGER);
- INSERT INTO contacts VALUES(1,'person',123);
+ raw.exec(`CREATE TABLE contacts(id INTEGER PRIMARY KEY,kind TEXT,created_at INTEGER,name TEXT,pronoun TEXT);
+ INSERT INTO contacts VALUES(1,'person',123,'原名','');
+ CREATE TABLE contact_settings(contact_id INTEGER PRIMARY KEY,reply_delay_min INTEGER DEFAULT 3);
+ INSERT INTO contact_settings(contact_id) VALUES(1);
  CREATE TABLE cards(id INTEGER PRIMARY KEY,category TEXT,scope TEXT,owner_contact_id INTEGER,content TEXT,asset_path TEXT,group_id INTEGER,blocked INTEGER DEFAULT 0,weight REAL,created_at INTEGER);
  CREATE TABLE favorites(id INTEGER PRIMARY KEY,message_id INTEGER,contact_id INTEGER,sender TEXT,content_type TEXT,text TEXT,asset_path TEXT,quote_text TEXT,quote_image TEXT,created_at INTEGER,fav_by TEXT);
  CREATE TABLE chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,contact_id INTEGER,sender TEXT,
@@ -139,4 +141,17 @@ test('Ashveil recall clears source and remains terminal against an edit',async()
  const event=await makeMutation({site,base:row.event,target:row.event.messageId,op:'edit',value:'不应复活'});
  await net.transport().publish(await net.transport().prepare(event));await bc.tick();
  assert.equal(b.db.prepare('SELECT text FROM chat_messages WHERE id=2').get().text,'');
+});
+
+import {makeProfileEvent} from './amoret-sync-profile.mjs';
+test('Independent contact settings converge without overwriting unchanged fields or echoing',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice();
+ const cycle=d=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:journal()});
+ const ac=cycle(a),bc=cycle(b);await ac.enroll();await bc.enroll();
+ a.db.prepare('UPDATE contacts SET name=? WHERE id=1').run('新名字');b.db.prepare('UPDATE contact_settings SET reply_delay_min=5 WHERE contact_id=1').run();
+ await ac.tick();await bc.tick();await ac.tick();await bc.tick();
+ assert.deepEqual(await a.adapter.snapshotProfile(),await b.adapter.snapshotProfile());
+ assert.equal(b.db.prepare('SELECT name FROM contacts WHERE id=1').get().name,'新名字');assert.equal(a.db.prepare('SELECT reply_delay_min FROM contact_settings WHERE contact_id=1').get().reply_delay_min,5);
+ assert.equal(net.rows.length,2);
+ await assert.rejects(makeProfileEvent({site,conversation,field:'apiKey',value:'secret'}),/Invalid/);
 });
