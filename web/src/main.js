@@ -146,11 +146,15 @@ function amoretContactScope(id) {
 }
 window.AmoretTextSyncAuto=createPilotController({
   site:'ashveil',access:fn=>window.AmoretBackup.withSyncTransport(fn),
-  prepare:async id=>{
+  prepare:async selection=>{
+    const id=typeof selection==='object'?selection.contactId:selection;
     await dbReady
     const conversation=amoretContactScope(id)
     if(!conversation)throw Error('Select an existing restored contact')
-    return window.AmoretBackup.withSyncTransport(({userId})=>({userId,conversation,contactId:Number(id)}))
+    return window.AmoretBackup.withSyncTransport(({userId})=>{
+      if(typeof selection==='object'&&(selection.userId!==userId||selection.conversation!==conversation))throw Error('自动同步联系人发生变化');
+      return {userId,conversation,contactId:Number(id)};
+    })
   },
   isCurrent:c=>amoretContactScope(c.contactId)===c.conversation,
   resolveReply:async(task,c)=>(await import('./local/services/chat.service.js')).resolveAmoretReply(task,c),
@@ -201,4 +205,18 @@ window.AmoretFreshRestore={
     }catch(e){startTicks();throw e;}
   },
   afterRestore(){location.reload();}
+};
+
+window.AmoretFreshRestore.matchScope=async payload=>{
+  await dbReady;
+  if(!canAutoBackup()||payload?.app!=='eunoia'||payload.scope?.type!=='full'||!Array.isArray(payload.tables?.contacts)||!Array.isArray(payload.tables?.chat_messages))return null;
+  const {sameMessageBaseline,ashveilBaseline}=await import('./utils/amoret-auto-enroll.mjs');
+  const matches=[];
+  for(const c of payload.tables.contacts){
+    if(c.kind!=='person'||!Number.isSafeInteger(c.id)||amoretContactScope(c.id)!==JSON.stringify([c.id,c.created_at,c.kind]))continue;
+    const local=syncDb.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(c.id);
+    const remote=payload.tables.chat_messages.filter(m=>m.contact_id===c.id);
+    if(sameMessageBaseline(local,remote,ashveilBaseline))matches.push({contactId:c.id,conversation:amoretContactScope(c.id)});
+  }
+  return matches.length===1?matches[0]:null;
 };
