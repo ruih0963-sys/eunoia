@@ -1,0 +1,17 @@
+name: Test Amoret sync transport
+on:
+  push:
+    branches: [amoret-sync]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test web/src/utils/amoret-sync-transport.test.mjs
