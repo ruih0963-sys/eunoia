@@ -81,7 +81,7 @@ if (isWebView()) {
 // Amoret: expose only the existing full-export format, on request from its local bridge.
 // No automatic upload, timer, download dialog or restore is triggered by the website.
 {
-  window.__amoretBuildBackupBlob = async () => {
+  window.__amoretBuildBackupBlob = async (userId=null) => {
     await dbReady
     if (!canAutoBackup()) throw new Error('数据库尚未就绪或正在导入')
     const [{ buildBackup, validateBackup }, { streamBackupChunks }] = await Promise.all([
@@ -89,6 +89,13 @@ if (isWebView()) {
     ])
     if (!canAutoBackup()) throw new Error('数据库正在恢复，请稍后再试')
     const data = buildBackup({ type: 'full' })
+    const sync=window.AmoretTextSyncAuto?.configuration();
+    if(sync&&sync.userId===userId&&sync.localScope&&sync.localScope!==sync.conversation){
+      // Preserve the provenance in the encrypted full snapshot. Until a cloud
+      // checkpoint can restore identity mappings too, do not use this snapshot
+      // as a new canonical identity; ordinary history recovery remains available.
+      data.scope.amoretLegacyIdentity={version:1,contactId:sync.contactId,localScope:sync.localScope,conversation:sync.conversation};
+    }
     const error = validateBackup(data)
     if (error) throw new Error(error)
     if (!Array.isArray(data.tables.contacts) || !Array.isArray(data.tables.chat_messages)) {
@@ -100,7 +107,7 @@ if (isWebView()) {
   }
 }
 
-window.AmoretBackup.start(() => window.__amoretBuildBackupBlob())
+window.AmoretBackup.start(userId => window.__amoretBuildBackupBlob(userId))
 
 // Explicit development pilot; no auto-enrollment, timers or production activation.
 window.AmoretTextSyncPilot = Object.freeze({
@@ -243,6 +250,7 @@ window.AmoretFreshRestore.matchScope=async payload=>{
   await dbReady;
   amoretVerifiedLegacy=null;
   if(!canAutoBackup()||payload?.app!=='eunoia'||payload.scope?.type!=='full'||!Array.isArray(payload.tables?.contacts)||!Array.isArray(payload.tables?.chat_messages))return null;
+  if(payload.scope.amoretLegacyIdentity!==undefined)return null; // Never split the stream using remapped backup IDs.
   const {sameMessageBaseline,ashveilBaseline,matchAshveilLegacy}=await import('./utils/amoret-auto-enroll.mjs');
   const matches=[];
   const localContacts=syncDb.prepare("SELECT * FROM contacts WHERE kind='person'").all();
