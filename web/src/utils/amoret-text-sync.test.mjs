@@ -68,6 +68,8 @@ function makeDevice(){
  INSERT INTO contacts VALUES(1,'person',123,'原名','');
  CREATE TABLE contact_settings(contact_id INTEGER PRIMARY KEY,reply_delay_min INTEGER DEFAULT 3);
  INSERT INTO contact_settings(contact_id) VALUES(1);
+ CREATE TABLE contact_desktop(contact_id INTEGER PRIMARY KEY,memo TEXT DEFAULT '',sign TEXT DEFAULT '');
+ INSERT INTO contact_desktop(contact_id) VALUES(1);
  CREATE TABLE cards(id INTEGER PRIMARY KEY,category TEXT,scope TEXT,owner_contact_id INTEGER,content TEXT,asset_path TEXT,group_id INTEGER,blocked INTEGER DEFAULT 0,weight REAL,created_at INTEGER);
  CREATE TABLE favorites(id INTEGER PRIMARY KEY,message_id INTEGER,contact_id INTEGER,sender TEXT,content_type TEXT,text TEXT,asset_path TEXT,quote_text TEXT,quote_image TEXT,created_at INTEGER,fav_by TEXT);
  CREATE TABLE chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,contact_id INTEGER,sender TEXT,
@@ -154,4 +156,40 @@ test('Independent contact settings converge without overwriting unchanged fields
  assert.equal(b.db.prepare('SELECT name FROM contacts WHERE id=1').get().name,'新名字');assert.equal(a.db.prepare('SELECT reply_delay_min FROM contact_settings WHERE contact_id=1').get().reply_delay_min,5);
  assert.equal(net.rows.length,2);
  await assert.rejects(makeProfileEvent({site,conversation,field:'apiKey',value:'secret'}),/Invalid/);
+});
+
+import {makeCardEvent} from './amoret-sync-mutations.mjs';
+test('Explicit card edit/delete and replay of old addition',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice();
+ const cycle=d=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:journal()});
+ const ac=cycle(a),bc=cycle(b);await ac.enroll();await bc.enroll();
+ a.db.prepare("INSERT INTO cards(category,scope,owner_contact_id,content) VALUES('main','contact',1,'待编辑字卡')").run();
+ await ac.tick();await bc.tick();
+ await ac.mutateCard('待编辑字卡','编辑后的字卡');await ac.tick();await bc.tick();
+ assert.ok((await b.adapter.snapshotCards()).includes('编辑后的字卡'));
+ assert.ok(!(await b.adapter.snapshotCards()).includes('待编辑字卡'));
+ await ac.mutateCard('编辑后的字卡',null);await ac.tick();await bc.tick();
+ const event=await makeCardEvent({site,conversation,text:'待编辑字卡'});
+ await net.transport().publish(await net.transport().prepare(event));
+ await bc.tick();assert.ok(!(await b.adapter.snapshotCards()).includes('待编辑字卡'));
+ assert.ok(!(await b.adapter.snapshotCards()).includes('编辑后的字卡'));
+});
+test('Own-message favorite can be removed on both devices',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice();
+ const cycle=d=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:journal()});
+ const ac=cycle(a),bc=cycle(b);await ac.enroll();await bc.enroll();
+ a.send('收藏取消测试');await ac.tick();await bc.tick();
+ const row=(await a.adapter.snapshot()).find(x=>x.event.text==='收藏取消测试');
+ await ac.mutate(row.event.sourceId,'favorite',true);await ac.tick();await bc.tick();
+ await ac.mutate(row.event.sourceId,'favorite',false);await ac.tick();await bc.tick();
+ assert.equal(b.db.prepare("SELECT count(*) AS n FROM favorites WHERE text='收藏取消测试'").get().n,0);
+});
+test('Persona or contact memo fields sync without changing unrelated settings',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice();
+ const cycle=d=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:journal()});
+ const ac=cycle(a),bc=cycle(b);await ac.enroll();await bc.enroll();
+ a.db.prepare('UPDATE contact_desktop SET memo=?,sign=? WHERE contact_id=1').run('记住约定','签名');
+ await ac.tick();await bc.tick();
+ assert.deepEqual({...b.db.prepare('SELECT memo,sign FROM contact_desktop WHERE contact_id=1').get()},{memo:'记住约定',sign:'签名'});
+ assert.equal(net.rows.length,2);
 });
