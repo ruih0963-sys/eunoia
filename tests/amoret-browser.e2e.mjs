@@ -149,6 +149,7 @@ try{
  await old.evaluate(async json=>{
    const {db,dbm,api}=window.__eunoia;
    const c=db.prepare("SELECT id FROM contacts WHERE kind='person' ORDER BY id LIMIT 1").get();
+   db.prepare("UPDATE contacts SET name='Test' WHERE id=?").run(c.id);
    db.prepare("INSERT INTO chat_messages(contact_id,sender,content_type,text,created_at) VALUES(?,'me','text','unrelated local history',900)").run(c.id);
    if(!await dbm.flushNow())throw Error('Fixture flush failed');
    await api.importBackup(JSON.parse(json.replace(/^\uFEFF/,'')),'merge');
@@ -159,6 +160,31 @@ try{
  assert.equal(oldResult.state,'baseline-not-matched');
  assert.equal(await old.evaluate(()=>window.AmoretTextSyncAuto.configuration()),null);
  assert.deepEqual(await texts(old),before);
+ // A second old installation has exactly matching history, but different local IDs.
+ const legacy=await openDevice('5'.repeat(32),false);
+ const legacyInfo=await legacy.evaluate(async json=>{
+   const {db,dbm,api}=window.__eunoia;
+   const backup=JSON.parse(json.replace(/^\uFEFF/,''));
+   const rc=backup.tables.contacts.find(c=>c.kind==='person'&&c.name==='Test');
+   if(!rc)throw Error('Missing backup contact');
+   db.prepare("INSERT INTO contacts(id,kind,name,created_at) VALUES(990,'person','Unrelated test contact',900)").run();
+   db.prepare("INSERT INTO chat_messages(id,contact_id,sender,content_type,text,created_at) VALUES(990,990,'me','text','preserve this unrelated chat',900)").run();
+   // Original importer assigns a new ID to the Test contact and its history.
+   if(!await dbm.flushNow())throw Error('Fixture flush failed');
+   await api.importBackup(backup,'merge');
+   const c=db.prepare("SELECT * FROM contacts WHERE name='Test' AND kind='person'").get();
+   const m=db.prepare("SELECT id FROM chat_messages WHERE contact_id=? AND text='fixture history'").get(c.id);
+   return {contactId:c.id,messageId:m.id,sourceContact:rc.id,sourceMessage:backup.tables?.chat_messages?.find(x=>x.contact_id===rc.id)?.id||1};
+ },payload);
+ assert.notEqual(legacyInfo.contactId,legacyInfo.sourceContact);
+ assert.notEqual(legacyInfo.messageId,legacyInfo.sourceMessage);
+ await legacy.evaluate(()=>window.AmoretBackup.maybeAutoSync());
+ await legacy.waitForFunction(()=>!!window.AmoretTextSyncAuto.configuration(),{},{timeout:30000});
+ const legacyConfig=await legacy.evaluate(()=>{window.AmoretTextSyncAuto.pause();return window.AmoretTextSyncAuto.configuration();});
+ assert.equal(legacyConfig.contactId,legacyInfo.contactId);
+ assert.equal(legacyConfig.legacyMigration,true);
+ assert.equal(JSON.parse(legacyConfig.conversation)[0],legacyInfo.sourceContact);
+ const legacySync=()=>legacy.evaluate(cfg=>window.AmoretTextSyncPilot.run('syncOnce',cfg.contactId,cfg),legacyConfig);
  const c=await openDevice('3'.repeat(32),false);
  const restored=await c.evaluate(()=>window.AmoretBackup.firstRestore());
  assert.equal(restored.state,'restored','pristine device must restore actual exported history');
@@ -180,6 +206,8 @@ try{
  await sync(b);await sync(a);await sync(b);await sync(a);
  assert.deepEqual((await texts(a)).sort(),['fixture history','phone message','desktop message'].sort());
  assert.deepEqual((await texts(b)).sort(),(await texts(a)).sort());
+ await legacySync();
+ assert.deepEqual((await texts(legacy)).sort(),['fixture history','phone message','desktop message','preserve this unrelated chat'].sort());
  assert.equal(rows.length,2);
  assert.ok(rows.every(r=>!r.envelope.includes('phone message')&&!r.envelope.includes('desktop message')));
  await action(a,'mutate',{id:idA,op:'favorite',value:true});await sync(a);await sync(b);
@@ -192,6 +220,13 @@ try{
  assert.deepEqual((await texts(b)).sort(),['fixture history','desktop message'].sort());
  await sync(b);
  assert.deepEqual((await texts(b)).sort(),['fixture history','desktop message'].sort());
+ // Mutate the original historic row from the remapped device.
+ await legacy.evaluate(({cfg,id})=>window.AmoretTextSyncPilot.run('mutate',cfg.contactId,cfg,{id,op:'edit',value:'legacy history edited'}),{cfg:legacyConfig,id:legacyInfo.messageId});
+ await legacySync();await sync(a);await sync(b);
+ assert.ok((await texts(a)).includes('legacy history edited'));
+ assert.ok((await texts(b)).includes('legacy history edited'));
+ assert.ok((await texts(legacy)).includes('preserve this unrelated chat'));
+ assert.equal(await legacy.evaluate(id=>window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='legacy history edited'").get().id===id,legacyInfo.messageId),true);
  const first=await a.evaluate(()=>window.AmoretBackup.withSyncTransport(({claims})=>claims.background(['e2e'],60000)));
  const second=await b.evaluate(()=>window.AmoretBackup.withSyncTransport(({claims})=>claims.background(['e2e'],60000)));
  assert.equal(first,true);assert.equal(second,false);
