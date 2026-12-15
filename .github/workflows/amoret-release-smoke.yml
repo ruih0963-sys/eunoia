@@ -1,0 +1,49 @@
+name: Verify deployed Amoret release
+on:
+  push:
+    branches: [amoret-release-smoke]
+permissions:
+  contents: read
+jobs:
+  public-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify exact public release assets (read only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import urllib.request, urllib.parse, re, time, hashlib
+          from concurrent.futures import ThreadPoolExecutor
+          def fetch(url):
+              req=urllib.request.Request(url,headers={'Cache-Control':'no-cache','User-Agent':'Amoret release smoke'})
+              with urllib.request.urlopen(req,timeout=20) as r:
+                  assert r.status==200
+                  return r.read().decode('utf-8')
+          def acheron():
+              root='https://ruih0963-sys.github.io/chat/'
+              html=fetch(root+'?release=2df9fd40')
+              assert 'js/core.js?v=20261215-amoret-sync1' in html
+              assert 'js/amoret-backup.js?v=20261215-amoret-sync1' in html
+              assert 'checkpointBaseline' in fetch(root+'js/amoret-sync-checkpoint.mjs?release=2df9fd40')
+              assert 'checkpointRestore' in fetch(root+'js/core.js?v=20261215-amoret-sync1')
+              print('Acheron: published HTML, versioned core and checkpoint module verified',flush=True)
+          def ashveil():
+              root='https://ruih0963-sys.github.io/eunoia/'
+              html=fetch(root+'?release=abc71f00')
+              paths=re.findall(r'<script[^>]+src=["\']([^"\']+\.js)["\']',html)
+              assert paths, 'missing JS bundle'
+              js='\n'.join(fetch(urllib.parse.urljoin(root,p)) for p in paths)
+              assert 'restore-in-progress' in js and 'checkpointRestore' in js, 'release markers missing'
+              print('Ashveil: published HTML and new restore-barrier/checkpoint bundle verified',flush=True)
+          for check in (acheron,ashveil):
+              for attempt in range(20):
+                  try:
+                      check()
+                      break
+                  except Exception as exc:
+                      print(check.__name__,attempt+1, str(exc),flush=True)
+                      if attempt==19: raise
+                      time.sleep(8)
+          PY
