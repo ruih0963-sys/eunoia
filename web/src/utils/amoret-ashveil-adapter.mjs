@@ -1,3 +1,4 @@
+import {pickFields,validField} from './amoret-sync-profile.mjs';
 import {makeTextEvent,verifyTextEvent,safeImage,safeVoice} from './amoret-text-sync.mjs';
 import {verifyMutation} from './amoret-sync-mutations.mjs';
 const SITE='ashveil';
@@ -138,5 +139,19 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
     })();
     if(!await flush())throw Error('Local card flush failed');
   }
-  return Object.freeze({snapshot,apply,applyMutation,snapshotCards,applyCard});
+  async function snapshotProfile(){
+    check();const c=db.prepare('SELECT name,pronoun FROM contacts WHERE id=?').get(contactId);
+    const st=db.prepare('SELECT * FROM contact_settings WHERE contact_id=?').get(contactId);
+    return pickFields(SITE,{...c,...st});
+  }
+  async function applyProfile(field,value){
+    check();if(!validField(SITE,field,value))throw Error('Unsupported profile field');
+    if(field==='name'||field==='pronoun')db.prepare('UPDATE contacts SET '+field+'=? WHERE id=?').run(value,contactId);
+    else{
+      db.prepare('INSERT OR IGNORE INTO contact_settings(contact_id) VALUES(?)').run(contactId);
+      db.prepare('UPDATE contact_settings SET '+field+'=? WHERE contact_id=?').run(value,contactId);
+    }
+    if(!await flush())throw Error('Local profile flush failed');
+  }
+  return Object.freeze({snapshot,apply,applyMutation,snapshotCards,applyCard,snapshotProfile,applyProfile});
 }
