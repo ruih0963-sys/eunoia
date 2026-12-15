@@ -408,11 +408,11 @@ function scheduleReply(dbRef, contactId, collectSourceId = null) {
   }
   const source = d.prepare('SELECT id,contact_id,sender,content_type,text,created_at,quote_id FROM chat_messages WHERE id=?').get(collectSourceId);
   const contact = d.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(contactId);
-  if (!source || !contact || contact.kind !== 'person' || source.sender !== 'me' ||
-      source.content_type !== 'text' || source.quote_id != null) {
-    console.warn('[amoret reply guard] unsupported reply source');
-    return;
-  }
+  if (!source || !contact || source.contact_id !== contactId || source.sender !== 'me') return;
+  // Local user sends of other message types still use the original scheduler.
+  // Remote inserts bypass this service, so they do not trigger a second reply.
+  if(contact.kind !== 'person'||source.content_type !== 'text'||source.quote_id!=null||typeof source.text!=='string'||!source.text.trim())
+    return scheduleReplyLocal(d,contactId,collectSourceId);
   const scope=JSON.stringify([contact.id,contact.created_at,contact.kind]);
   const identity=[scope,String(source.id),source.created_at*1000,source.sender,source.text];
   const valid=()=>{
