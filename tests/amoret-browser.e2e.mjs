@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createCipheriv,randomBytes} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
@@ -14,7 +15,7 @@ const gates=new Map();
 const claims=new Map();
 const contexts=[];
 const errors=[];
-let cloudUnavailable=false;
+let cloudUnavailable=false,snapshot=null;
 const cors={'access-control-allow-origin':'*','access-control-allow-methods':'GET,POST,OPTIONS','access-control-allow-headers':'authorization,apikey,content-type,prefer','content-type':'application/json'};
 const vendor={
  '/ajax/libs/localforage/1.10.0/localforage.min.js':join(deps,'node_modules/localforage/dist/localforage.min.js'),
@@ -46,11 +47,13 @@ async function mock(route){
  if(u.pathname==='/rest/v1/rpc/amoret_claim_background'){
   const k=body.p_site+'/'+body.p_scope_hash;if(gates.has(k))return reply(false);gates.set(k,true);return reply(true);
  }
- if(u.pathname.includes('/storage/v1/object/list/'))return reply([]);
+ if(u.pathname.includes('/storage/v1/object/list/'))return reply(snapshot?[{id:'fixture-snapshot',name:snapshot.name,metadata:{size:snapshot.data.length}}]:[]);
+ if(snapshot&&u.pathname==='/storage/v1/object/authenticated/amoret-backups/'+uid+'/'+site+'/'+snapshot.name)
+   return route.fulfill({status:200,headers:{...cors,'content-type':'application/octet-stream'},body:snapshot.data});
  // Never permit a real backend request or a backup write in test.
  return reply({message:'blocked non-test backend operation'},403);
 }
-async function openDevice(device){
+async function openDevice(device,seed=true){
  const ctx=await browser.newContext({serviceWorkers:'block'});
  contexts.push(ctx);
  await ctx.route('**/*',mock);
@@ -58,7 +61,7 @@ async function openDevice(device){
  page.on('pageerror',e=>{errors.push(String(e.message));console.error('page error:',e.message);});
  await page.goto(url,{waitUntil:'domcontentloaded',timeout:90000});
  await page.waitForFunction(s=>!!window.AmoretTextSyncAuto&&!!window.AmoretBackup&&(s==='acheron'?typeof amoretLoadedSession!=='undefined'&&!!amoretLoadedSession&&amoretLoadedSession===SESSION_ID:!!window.__eunoia?.db?.ready),site,{timeout:90000});
- if(site==='acheron'){
+ if(seed&&site==='acheron'){
   await page.evaluate(async()=>{
    const id='amoret-e2e-fixture';
    await localforage.setItem(APP_PREFIX+'sessionList',[{id,name:'Test'}]);
@@ -70,7 +73,7 @@ async function openDevice(device){
   });
   await page.reload({waitUntil:'domcontentloaded'});
   await page.waitForFunction(()=>typeof amoretLoadedSession!=='undefined'&&amoretLoadedSession==='amoret-e2e-fixture'&&!!window.AmoretTextSyncAuto,{},{timeout:90000});
- }else{
+ }else if(seed&&site==='ashveil'){
   await page.evaluate(async()=>{
    const {db,dbm}=window.__eunoia;
    const c=db.prepare("SELECT id FROM contacts WHERE kind='person' ORDER BY id LIMIT 1").get();
@@ -122,6 +125,29 @@ try{
  await a.evaluate(()=>window.AmoretBackup.open());
  await a.getByText('双设备同步（试验版）',{exact:true}).waitFor({timeout:15000});
  await a.locator('#amoret-backup-panel').getByRole('button',{name:'关闭',exact:true}).click();
+ // Use the site's actual exporter and a correctly authenticated encrypted cloud fixture.
+ const payload=await a.evaluate(async s=>{
+   if(s==='ashveil')return (await window.__amoretBuildBackupBlob()).text();
+   const p=await window.ChatBackup.buildBackupPayload({inclMsgs:true,inclSet:true,inclCustom:true,inclAnn:true,inclThemes:true,inclDg:true,inclStickers:true},true);
+   return window.ChatBackup.serializeBackupV4(p);
+ },site);
+ const name=Date.now()+'-'+'1'.repeat(32)+'-'+'a'.repeat(32)+'.amr';
+ const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',Buffer.alloc(32,17),iv);
+ cipher.setAAD(Buffer.from(uid+'/'+site+'/'+name+'|0'));
+ const body=Buffer.concat([cipher.update(payload,'utf8'),cipher.final(),cipher.getAuthTag()]);
+ snapshot={name,data:Buffer.concat([Buffer.from([65,77,82,49,0]),iv,body])};
+ const existing=await a.evaluate(()=>window.AmoretBackup.firstRestore());
+ assert.equal(existing.state,'existing-local-data','existing device must not be overwritten');
+ const c=await openDevice('3'.repeat(32),false);
+ const restored=await c.evaluate(()=>window.AmoretBackup.firstRestore());
+ assert.equal(restored.state,'restored','pristine device must restore actual exported history');
+ await c.evaluate(()=>window.AmoretFreshRestore.afterRestore()).catch(e=>{if(!/context was destroyed|navigation/i.test(String(e)))throw e;});
+ await c.waitForFunction(s=>!!window.AmoretTextSyncAuto&&(s==='acheron'?typeof amoretLoadedSession!=='undefined'&&amoretLoadedSession==='amoret-e2e-fixture':!!window.__eunoia?.db?.ready&&!!window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='fixture history'").get()),site,{timeout:90000});
+ assert.deepEqual(await texts(c),['fixture history']);
+ await c.evaluate(()=>window.AmoretBackup.maybeAutoSync());
+ await c.waitForFunction(()=>window.AmoretTextSyncAuto?.configuration()&&!window.AmoretTextSyncAuto.configuration().paused,{},{timeout:30000});
+ await c.evaluate(()=>window.AmoretTextSyncAuto.pause());
+ snapshot=null;
  const idA=await add(a,'phone message');
  await add(b,'desktop message');
  cloudUnavailable=true;
