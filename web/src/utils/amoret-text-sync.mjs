@@ -1,5 +1,5 @@
 // Append-only text sync pilot. Explicit enrollment; no timers or production activation.
-import {verifyMutation, makeCardEvent, verifyCardEvent} from './amoret-sync-mutations.mjs';
+import {verifyMutation, makeMutation, createMutationQueue, makeCardEvent, verifyCardEvent} from './amoret-sync-mutations.mjs';
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 // Only bounded self-contained raster data URLs; no SVG, remote URLs or blob references.
@@ -150,5 +150,20 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       return {sent,received,cursor:state.cursor,conflicts:state.conflicts||0};
     });
   }
-  return Object.freeze({enroll,tick});
+  async function mutate(sourceId,op,value){
+    return exclusive(async()=>{
+      const state=await journal.read();
+      if(!state||state.version!==1)throw Error('Enroll before mutating');
+      const row=(await snapshot()).find(r=>r.event.sourceId===String(sourceId));
+      if(!row)return {unsupported:true};
+      const target=row.originId||state.identities?.[row.localKey]||row.event.messageId;
+      if(state.tombstones?.[target])throw Error('Message already removed');
+      const event=await makeMutation({site,base:row.event,target,op,value});
+      await createMutationQueue({journal,transport,site,conversation}).enqueue(event,row);
+      const result=await adapter.applyMutation(event);
+      if(result?.missing)throw Error('Mutation queued but local target needs verification');
+      return {...result,queued:true};
+    });
+  }
+  return Object.freeze({enroll,tick,mutate});
 }
