@@ -184,10 +184,10 @@
         const path=c.session.user.id+'/'+SITE+'/'+row.name;
         const blob=await unseal(await download(c,path),c.key,path);
         if(blob.size>100*1024*1024)throw Error('备份过大，无法自动验证同步范围');
-        return {userId:c.session.user.id,payload:JSON.parse((await blob.text()).replace(/^\uFEFF/,''))};
+        return {userId:c.session.user.id,restoredHere:c.firstRestore===row.name,payload:JSON.parse((await blob.text()).replace(/^\uFEFF/,''))};
       });
       if(!snapshot)return {state:'no-backup'};
-      const selection=await siteAdapter.matchScope(snapshot.payload);
+      const selection=await siteAdapter.matchScope(snapshot.payload,{userId:snapshot.userId,restoredHere:snapshot.restoredHere});
       if(!selection)return {state:'baseline-not-matched'};
       if(!ctl.autoEligible())return {state:'not-eligible'};
       const current=await config();
