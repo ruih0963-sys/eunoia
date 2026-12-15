@@ -16,6 +16,8 @@ export function validateCheckpoint(cp,{userId,site='ashveil',contactId,localScop
  const localKey=k=>{try{const a=JSON.parse(k);return Array.isArray(a)&&a.length===4&&a[0]===conversation&&/^\d+$/.test(a[1])&&Number.isSafeInteger(Number(a[1]))&&Number(a[1])>0&&Number.isSafeInteger(a[2])&&a[2]>=0&&['me','contact'].includes(a[3]);}catch(_){return false;}};
  if(!plain(j)||j.version!==1||!Number.isSafeInteger(j.cursor)||j.cursor<0||
     !dict(j.seen,(k,v)=>localKey(k)&&v===true)||
+    !dict(j.historyPublished||{},(k,v)=>localKey(k)&&v===true)||
+    (j.historyRepairV1!==undefined&&typeof j.historyRepairV1!=='boolean')||
     !dict(j.identities||{},(k,v)=>localKey(k)&&HEX.test(v))||
     !dict(j.seenCards||{},(k,v)=>HEX.test(k)&&v===true)||
     !dict(j.tombstones||{},(k,v)=>HEX.test(k)&&['delete','recall'].includes(v))||
@@ -43,7 +45,7 @@ export function validateCheckpoint(cp,{userId,site='ashveil',contactId,localScop
  return {version:1,site,userId,contactId,localScope,conversation,
    mappings:mappings.map(({message_id,contact_id,local_id,local_key})=>({message_id,contact_id,local_id,local_key})),
    aliases:aliases.map(({local_id,conversation,source_id})=>({local_id,conversation,source_id})),
-   journal:{version:1,cursor:j.cursor,seen:j.seen,identities:j.identities||{},seenCards:j.seenCards||{},tombstones:j.tombstones||{},
+   journal:{version:1,cursor:j.cursor,historyRepairV1:!!j.historyRepairV1,historyPublished:j.historyPublished||{},seen:j.seen,identities:j.identities||{},seenCards:j.seenCards||{},tombstones:j.tombstones||{},
     cardTombstones:j.cardTombstones||{},profile:j.profile||{},outbox:j.outbox.map(({event_id,site,envelope})=>({event_id,site,envelope})),
     conflicts:Number.isSafeInteger(j.conflicts)&&j.conflicts>=0?j.conflicts:0}};
 }
