@@ -120,8 +120,30 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       let caughtUp=false;
       for(let page=0;page<5;page++) {
         const result=await transport.pull(state.cursor);
-        for(const entry of result.events) {
+        for(let i=0;i<result.events.length;i++) {
+          const entry=result.events[i];
           const raw=entry.payload;
+          // Only group contiguous message appends for this conversation. All
+          // mutations and tombstones retain their original sequence ordering.
+          if(adapter.applyMany&&raw.kind==='message.text.append'&&raw.conversation===conversation&&!state.tombstones?.[raw.messageId]){
+            const batch=[],entries=[];
+            for(let j=i;j<result.events.length&&batch.length<20;j++){
+              const next=result.events[j],p=next.payload;
+              if(p.kind!=='message.text.append'||p.conversation!==conversation||state.tombstones?.[p.messageId])break;
+              batch.push(await verifyTextEvent(site,p));entries.push(next);
+            }
+            const applied=await adapter.applyMany(batch);
+            if(!Array.isArray(applied)||applied.length!==batch.length||applied.some(x=>typeof x?.localKey!=='string'))throw Error('Remote batch not durably applied');
+            const seen={...state.seen},identities={...state.identities};
+            for(let j=0;j<applied.length;j++){
+              seen[applied[j].localKey]=true;identities[applied[j].localKey]=batch[j].messageId;
+              if(applied[j].inserted)received++;
+            }
+            state={...state,cursor:entries.at(-1).seq,seen,identities};
+            await journal.write(state);
+            i+=batch.length-1;
+            continue;
+          }
           const event=raw.kind==='profile.field.set'?await verifyProfileEvent(site,raw):raw.kind==='message.mutate'?await verifyMutation(site,raw):raw.kind==='library.card.change'?await verifyCardChange(site,raw):raw.kind==='library.card.add'?await verifyCardEvent(site,raw):await verifyTextEvent(site,raw);
           if(event.conversation!==conversation){
             state={...state,cursor:entry.seq};
