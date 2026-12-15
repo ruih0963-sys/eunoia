@@ -194,7 +194,8 @@
                     <!-- 文本 / 信件 -->
                     <div v-else class="st-fav-text">{{ it.text || (it.content_type === 'letter' ? '[信件]' : '') }}</div>
                   </div>
-                  <AppIcon class="st-fav-star" name="star" :size="16" color="#e8b94e" filled />
+                  <button v-if="(it.fav_by || 'me') === 'me' && it.message_id != null && !['letter','question'].includes(it.content_type)" type="button" class="st-fav-remove" aria-label="取消收藏" title="取消收藏" @click.stop="removeOwnFavorite(it)"><AppIcon name="star" :size="16" color="#e8b94e" filled /></button>
+                  <AppIcon v-else class="st-fav-star" name="star" :size="16" color="#e8b94e" filled />
                 </div>
               </div>
             </div>
@@ -455,6 +456,13 @@ const curContact = computed(
 )
 
 /* ── 数据加载：切联系人重取全量消息；收藏每次重新拉取（收藏后返回要同步更新） ── */
+async function removeOwnFavorite(it) {
+  if (!window.confirm('确定取消收藏这条消息吗？')) return
+  try {
+    const r=await api.removeMessageFavorite(it.id)
+    if(r?.removed)favorites.value=favorites.value.filter(f=>String(f.id)!==String(it.id))
+  } catch(e) { window.alert('取消收藏暂未完成：'+(e?.message||e)) }
+}
 async function load() {
   loading.value = true
   try {
@@ -929,6 +937,7 @@ onBeforeUnmount(() => {
 .st-fav-text { font-size: 14px; color: var(--text); line-height: 1.55; word-break: break-word; white-space: pre-wrap; }
 .st-fav-img { max-width: 180px; max-height: 180px; border-radius: 8px; display: block; }
 .st-fav-star { flex: 0 0 auto; margin-top: 2px; }
+.st-fav-remove { flex:0 0 auto; border:0; background:transparent; padding:4px; cursor:pointer; align-self:flex-start; }
 
 /* 收藏里的语音条 */
 .st-voice { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
