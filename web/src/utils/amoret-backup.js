@@ -266,5 +266,18 @@
     window.addEventListener('online',()=>runBackup());
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)runBackup();});
   }
-  window.AmoretBackup={open,start};
+  // Explicit pilot only: reuse the authenticated backup account/key without exporting secrets.
+  async function withSyncTransport(fn) {
+    if(typeof fn!=='function')throw Error('Invalid sync callback');
+    if(!navigator.locks || !navigator.locks.request)throw Error('Cross-tab locking is required for sync');
+    return lock(async()=>{
+      const c=await refresh(await config());
+      if(!c.key)throw Error('Missing encryption key');
+      const {createSyncTransport}=await import('./amoret-sync-transport.mjs');
+      const transport=createSyncTransport({site:SITE,userId:c.session.user.id,key:c.key,
+        request:(path,options={})=>request(path,{...options,token:c.session.access_token,timeout:30000})});
+      return fn({transport,userId:c.session.user.id,site:SITE});
+    });
+  }
+  window.AmoretBackup={open,start,withSyncTransport};
 })();
