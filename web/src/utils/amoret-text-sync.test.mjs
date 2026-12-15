@@ -79,10 +79,10 @@ function makeDevice(){
  INSERT INTO chat_messages(contact_id,sender,text,created_at) VALUES(1,'me','旧消息',1);`);
  const db={exec:s=>raw.exec(s),prepare:s=>raw.prepare(s),
  transaction:fn=>()=>{raw.exec('BEGIN');try{const v=fn();raw.exec('COMMIT');return v;}catch(e){raw.exec('ROLLBACK');throw e;}}};
- let fail=false;
- const adapter=createAshveilTextAdapter({db,contactId:1,isReady:()=>true,flush:async()=>{if(fail){fail=false;return false;}return true;}});
+ let fail=false,flushes=0;
+ const adapter=createAshveilTextAdapter({db,contactId:1,isReady:()=>true,flush:async()=>{flushes++;if(fail){fail=false;return false;}return true;}});
  return {adapter,db,send:text=>db.prepare("INSERT INTO chat_messages(contact_id,sender,text,created_at) VALUES(1,'me',?,2)").run(text),
- texts:()=>db.prepare('SELECT text FROM chat_messages').all().map(x=>x.text),failNextSave:()=>{fail=true;}};
+ flushCount:()=>flushes,texts:()=>db.prepare('SELECT text FROM chat_messages').all().map(x=>x.text),failNextSave:()=>{fail=true;}};
 }
 test('Ashveil real SQLite: colliding local IDs, retry, dedupe and durable cursor',()=>runTest(site,conversation,makeDevice));
 test('Ashveil: mismatched contact or sender cannot insert',async()=>{
@@ -235,4 +235,22 @@ test('repair pre-enrollment histories that differ, deduplicate shared rows, pres
  const count=net.rows.length;await repair(a,ja).tick();await repair(b,jb).tick();
  assert.equal(net.rows.length,count);
  assert.ok(!a.texts().includes('仅电脑已有')&&!b.texts().includes('仅电脑已有'));
+});
+
+test('mobile receiver saves 20 incoming messages per batch and does not advance on failed flush',async()=>{
+ const a=makeDevice(),b=makeDevice(),net=await network(site),ja=journal(),jb=journal();
+ const ac=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:a.adapter,journal:ja});
+ const bc=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:b.adapter,journal:jb});
+ await ac.enroll();await bc.enroll();
+ for(let i=0;i<45;i++)a.send('batch fixture '+i);
+ await ac.tick();
+ b.failNextSave();
+ const cursor=(await jb.read()).cursor;
+ await assert.rejects(bc.tick(),/batch flush failed/);
+ assert.equal((await jb.read()).cursor,cursor);
+ const before=b.flushCount();await bc.tick();
+ assert.equal(b.flushCount()-before,3);
+ assert.equal(b.texts().length,46);
+ assert.equal(new Set(b.texts()).size,46);
+ assert.equal((await jb.read()).cursor,45);
 });
