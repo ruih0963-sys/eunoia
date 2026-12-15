@@ -1,0 +1,87 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {webcrypto} from 'node:crypto';
+import {createTextSyncCycle,makeTextEvent} from './amoret-text-sync.mjs';
+import {createSyncTransport} from './amoret-sync-transport.mjs';
+if(!globalThis.crypto)Object.defineProperty(globalThis,'crypto',{value:webcrypto});
+const uid='00000000-0000-4000-8000-000000000001';
+function journal(){
+ let state;
+ return {read:async()=>structuredClone(state),write:async x=>{state=structuredClone(x);}};
+}
+async function network(site){
+ const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+ const rows=[];let lose=false;
+ const request=async(path,options={})=>{
+  const p=new URL(path,'https://example.invalid').searchParams;
+  if(options.method==='POST'){
+   const row=options.body;
+   if(!rows.some(x=>x.event_id===row.event_id&&x.site===row.site))rows.push({...row,seq:rows.length+1});
+   if(lose){lose=false;throw Error('offline after upload');}
+   return {};
+  }
+  const s=p.get('site')?.slice(3), id=p.get('event_id')?.slice(3), after=Number(p.get('seq')?.slice(3)||0);
+  return {json:async()=>rows.filter(r=>r.site===s&&(!id||r.event_id===id)&&r.seq>after).slice(0,Number(p.get('limit')))};
+ };
+ return {rows,lose:()=>{lose=true},transport:()=>createSyncTransport({site,userId:uid,key,request})};
+}
+async function runTest(site,conversation,makeDevice){
+ const net=await network(site);
+ const a=makeDevice(),b=makeDevice();
+ const ja=journal(),jb=journal();
+ const ac=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:a.adapter,journal:ja});
+ const bc=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:b.adapter,journal:jb});
+ assert.deepEqual(await ac.enroll(),{baseline:1});
+ assert.deepEqual(await bc.enroll(),{baseline:1});
+ assert.equal(net.rows.length,0);
+ a.send('手机新消息');
+ b.send('电脑新消息');
+ net.lose();
+ await assert.rejects(ac.tick(),/offline/);
+ assert.equal((await ja.read()).outbox.length,1);
+ await bc.tick();
+ await ac.tick();
+ await bc.tick();
+ assert.equal(net.rows.length,2);
+ assert.deepEqual(a.texts().sort(),['手机新消息','电脑新消息','旧消息'].sort());
+ assert.deepEqual(b.texts().sort(),a.texts().sort());
+ await ac.tick();await bc.tick();
+ assert.equal(net.rows.length,2);
+ assert.equal(a.texts().length,3);
+ assert.equal(b.texts().length,3);
+ a.send('断网后补齐');
+ await ac.tick();
+ b.failNextSave();
+ const old=(await jb.read()).cursor;
+ await assert.rejects(bc.tick(),/flush failed/);
+ assert.equal((await jb.read()).cursor,old);
+ await bc.tick();
+ assert.equal(b.texts().filter(x=>x==='断网后补齐').length,1);
+ assert.equal(net.rows.length,3);
+}
+import {DatabaseSync} from 'node:sqlite';
+import {createAshveilTextAdapter} from './amoret-ashveil-adapter.mjs';
+const site='ashveil',conversation=JSON.stringify([1,123,'person']);
+function makeDevice(){
+ const raw=new DatabaseSync(':memory:');
+ raw.exec(`CREATE TABLE contacts(id INTEGER PRIMARY KEY,kind TEXT,created_at INTEGER);
+ INSERT INTO contacts VALUES(1,'person',123);
+ CREATE TABLE chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,contact_id INTEGER,sender TEXT,
+ content_type TEXT DEFAULT 'text',text TEXT,asset_path TEXT,card_id INTEGER,author_member_id INTEGER,
+ quote_id INTEGER,quote_text TEXT DEFAULT '',quote_image TEXT DEFAULT '',recalled INTEGER DEFAULT 0,
+ created_at INTEGER,read_receipt TEXT,read INTEGER);
+ INSERT INTO chat_messages(contact_id,sender,text,created_at) VALUES(1,'me','旧消息',1);`);
+ const db={exec:s=>raw.exec(s),prepare:s=>raw.prepare(s),
+ transaction:fn=>()=>{raw.exec('BEGIN');try{const v=fn();raw.exec('COMMIT');return v;}catch(e){raw.exec('ROLLBACK');throw e;}}};
+ let fail=false;
+ const adapter=createAshveilTextAdapter({db,contactId:1,isReady:()=>true,flush:async()=>{if(fail){fail=false;return false;}return true;}});
+ return {adapter,send:text=>db.prepare("INSERT INTO chat_messages(contact_id,sender,text,created_at) VALUES(1,'me',?,2)").run(text),
+ texts:()=>db.prepare('SELECT text FROM chat_messages').all().map(x=>x.text),failNextSave:()=>{fail=true;}};
+}
+test('Ashveil real SQLite: colliding local IDs, retry, dedupe and durable cursor',()=>runTest(site,conversation,makeDevice));
+test('Ashveil: mismatched contact or sender cannot insert',async()=>{
+ const d=makeDevice();
+ const p=await makeTextEvent({site,conversation:'other',sender:'me',text:'wrong',time:2000,sourceId:'2'});
+ await assert.rejects(d.adapter.apply(p),/different contact/);
+ assert.equal(d.texts().length,1);
+});
