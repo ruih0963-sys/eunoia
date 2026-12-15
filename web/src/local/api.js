@@ -1313,11 +1313,11 @@ export function buildBackup(scope) {
 // 导入后立即强制落盘（await flushNow）：备份动辄几十上百 MB，
 // 若不等待写完 IndexedDB 就刷新页面，数据会停留在内存里没进库，
 // 表现为「提示导入成功、刷新后还是原来的数据」。
-export async function importBackup(payload, mode, onProgress) {
+export async function importBackup(payload, mode, onProgress, options) {
   if (onProgress) {
     try { onProgress({ phase: 'prepare', label: '正在准备数据…', done: 0, total: 0 }) } catch (e) { /* ignore */ }
   }
-  const r = await backupService.importBackup(payload, mode, onProgress)
+  const r = await backupService.importBackup(payload, mode, onProgress, options)
   /* backupService 已在写入完成后把 payload.tables 置空（释放音乐封面等大对象树）。
      这里让出一个宏任务，给 WebView 的 GC 一个回收窗口，避免紧接着 flushNow→export()
      复制整库时，刚释放的对象树还没被回收、与导出副本短暂叠加触发 OOM 闪退。

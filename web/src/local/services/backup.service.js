@@ -330,7 +330,7 @@ function matchSong(row) {
 
 /* 覆盖模式：先删后灌（删除 / 插入均分批，批间让出主线程，避免长阻塞）。
    删除阶段的行数也计入进度总量，让进度条在「清理旧数据」阶段就有反馈。 */
-async function applyOverwrite(tables, known, refTables, scope, ctx) {
+async function applyOverwrite(tables, known, refTables, scope, ctx, pristineRestore=false) {
   const type = (scope && scope.type) || 'full'
   const countRows = (t, extra) => {
     try { return db.prepare(`SELECT COUNT(*) c FROM ${t}${extra ? ` WHERE ${extra}` : ''}`).get().c } catch (e) { return 0 }
@@ -407,7 +407,7 @@ async function applyOverwrite(tables, known, refTables, scope, ctx) {
   for (const t of known) {
     const rows = tables[t]
     if (!rows || !rows.length) continue
-    inserted[t] = await insertChunked(t, rows, refTables.has(t), ctx)
+    inserted[t] = await insertChunked(t, rows, refTables.has(t), ctx,pristineRestore&&type==='full'&&['contact_desktop','contact_settings','wallets'].includes(t))
   }
   return { inserted, kept }
 }
@@ -704,7 +704,7 @@ async function batchDelete(t, where, ctx) {
 }
 
 /* 分批插入（覆盖模式用，保留原 id）：每 IMPORT_CHUNK 行一个事务，批间让出主线程。 */
-async function insertChunked(t, rows, orIgnore, ctx) {
+async function insertChunked(t, rows, orIgnore, ctx,replacePristineDefaults=false) {
   const cols = localCols(t)
   const useCols = Object.keys(rows[0]).filter((c) => cols.has(c))
   if (!useCols.length) fail(`表 ${t} 没有可导入的字段`)
@@ -713,7 +713,9 @@ async function insertChunked(t, rows, orIgnore, ctx) {
       fail(`备份缺少表 ${t} 的必填字段 ${name}`)
     }
   }
-  const verb = orIgnore ? 'INSERT OR IGNORE' : 'INSERT'
+  // Fresh guarded restore only: a UI read may have recreated singleton defaults between chunks.
+  // The authenticated backup takes precedence over these newly generated defaults.
+  const verb = replacePristineDefaults&&!orIgnore ? 'INSERT OR REPLACE' : orIgnore ? 'INSERT OR IGNORE' : 'INSERT'
   const sql = `${verb} INTO ${t} (${useCols.join(',')}) VALUES (${useCols.map(() => '?').join(',')})`
   emitProgress(ctx, 'import', `正在导入${LABELS[t] || t}…`)
   for (let i = 0; i < rows.length; i += IMPORT_CHUNK) {
@@ -750,7 +752,7 @@ function fixSequences(tables) {
    onProgress({ phase, label, done, total })：导入进度回调，phase 取值
    'prepare'(准备) | 'delete'(清理旧数据) | 'import'(正在导入某表) | 'save'(落盘保存)。
    UI 用它展示进度条与「正在导入 X」文案；传 null 则静默（无 UI 场景）。 */
-export async function importBackup(payload, mode, onProgress) {
+export async function importBackup(payload, mode, onProgress, {pristineRestore=false}={}) {
   const err = validateBackup(payload)
   if (err) fail(err)
   const m = mode === 'overwrite' ? 'overwrite' : 'merge'
@@ -781,7 +783,7 @@ export async function importBackup(payload, mode, onProgress) {
   try {
     emitProgress(ctx, 'prepare', '正在准备数据…')
     if (m === 'overwrite') {
-      const r = await applyOverwrite(tables, known, refTables, payload.scope, ctx)
+      const r = await applyOverwrite(tables, known, refTables, payload.scope, ctx,pristineRestore)
       inserted = r.inserted
       kept = r.kept || []
     } else {

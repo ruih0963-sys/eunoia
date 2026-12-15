@@ -103,7 +103,7 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
       if(!Number.isSafeInteger(time)||time<0)continue;
       const localKey=key(conversation,m.id,time,m.sender);
       if((m.sync_id&&(m.mapped_contact!==contactId||m.mapped_key!==localKey))||(m.legacy_id!=null&&m.legacy_scope!==conversation))throw Error('Stale local message mapping');
-      result.push({localKey,localSourceId:String(m.id),remote:!!m.sync_id,originId:m.sync_id||undefined,
+      result.push({localKey,localSourceId:String(m.id),remote:!!m.sync_id,historicalAlias:m.legacy_id!=null,originId:m.sync_id||undefined,
         event:await makeTextEvent({site:SITE,conversation,sender:m.sender,...data,time,sourceId:String(m.legacy_id??m.id)})});
     }
     check();return result;

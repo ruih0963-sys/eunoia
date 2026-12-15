@@ -1,7 +1,7 @@
 name: Test Amoret two-device sync
 on:
   push:
-    branches: [amoret-sync]
+    branches: [amoret-sync, amoret-history-repair]
   workflow_dispatch:
 permissions:
   contents: read

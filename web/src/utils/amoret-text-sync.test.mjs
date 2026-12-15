@@ -212,3 +212,27 @@ test('Legacy mapped message keeps original cloud identity through edits from bot
  await ac.mutate(1,'delete',null);await ac.tick();await bc.tick();
  assert.deepEqual(b.texts(),[]);assert.deepEqual(a.texts(),[]);
 });
+
+test('repair pre-enrollment histories that differ, deduplicate shared rows, preserve cloud deletes and restart progress',async()=>{
+ const a=makeDevice(),b=makeDevice(),net=await network(site),ja=journal(),jb=journal();
+ a.send('仅电脑已有');b.send('仅手机已有');
+ const oldA=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:a.adapter,journal:ja});
+ const oldB=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:b.adapter,journal:jb});
+ await oldA.enroll();await oldB.enroll();
+ assert.equal(net.rows.length,0);
+ const repair=(d,j)=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:j,repairHistory:true});
+ const ac=repair(a,ja),bc=repair(b,jb);
+ net.lose();await assert.rejects(ac.tick(),/offline/);
+ assert.ok((await ja.read()).outbox.length>0);
+ await ac.tick();await bc.tick();await ac.tick();await bc.tick();
+ const expected=['旧消息','仅电脑已有','仅手机已有'].sort();
+ assert.deepEqual(a.texts().sort(),expected);assert.deepEqual(b.texts().sort(),expected);
+ assert.equal((await ja.read()).historyRepairV1,true);assert.equal((await jb.read()).historyRepairV1,true);
+ const row=(await a.adapter.snapshot()).find(x=>x.event.text==='仅电脑已有');
+ await ac.mutate(row.localSourceId??row.event.sourceId,'delete',null);
+ await ac.tick();await bc.tick();
+ assert.ok(!b.texts().includes('仅电脑已有'));
+ const count=net.rows.length;await repair(a,ja).tick();await repair(b,jb).tick();
+ assert.equal(net.rows.length,count);
+ assert.ok(!a.texts().includes('仅电脑已有')&&!b.texts().includes('仅电脑已有'));
+});

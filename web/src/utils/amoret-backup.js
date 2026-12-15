@@ -372,7 +372,13 @@
   function start(build) {
     adapter=build;if(started)return;started=true;
     // Only opt-in users are scheduled. Never navigate, reload, restore or touch chat state.
-    setTimeout(()=>maybeAutoSync().catch(e=>console.warn('[amoret automatic enrollment]',e)),5000);
+    const tryAuto=()=>maybeAutoSync().catch(e=>console.warn('[amoret automatic enrollment]',e));
+    setTimeout(tryAuto,5000);
+    // Startup might precede session loading or a network connection.
+    // Retry only when no enrolled/paused/disabled scope exists.
+    setInterval(tryAuto,60000);
+    window.addEventListener('online',tryAuto);
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)tryAuto();});
     setTimeout(()=>runBackup(),30000);
     setInterval(()=>runBackup(),300000);
     window.addEventListener('online',()=>runBackup());

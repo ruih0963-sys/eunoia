@@ -49,7 +49,7 @@ export async function verifyTextEvent(site,p) {
 }
 // journal.read/write must be durable and scoped to account, site and installation.
 // Caller must serialize cycles. Source adapter returns localKey, event, remote.
-export function createTextSyncCycle({site,conversation,transport,adapter,journal}) {
+export function createTextSyncCycle({site,conversation,transport,adapter,journal,repairHistory=false}) {
   if(typeof conversation!=='string'||!conversation||conversation.length>300)throw Error('Invalid conversation scope');
   let running=false;
   async function snapshot(){
@@ -90,11 +90,11 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       let state=await journal.read();
       if(!state || state.version!==1) throw Error('Enroll before syncing');
       const rows=await snapshot();
-      const seen={...state.seen}, identities={...state.identities},seenCards={...state.seenCards},outbox=[...state.outbox];
+      const seen={...state.seen}, identities={...state.identities},seenCards={...state.seenCards},outbox=[...state.outbox],historyPublished={...state.historyPublished};
       for(const row of rows) {
         if(Object.hasOwn(seen,row.localKey)) continue;
         identities[row.localKey]=row.originId||row.event.messageId;
-        if(!row.remote) outbox.push(await transport.prepare(await verifyTextEvent(site,row.event)));
+        if(!row.remote&&!state.tombstones?.[row.event.messageId]){outbox.push(await transport.prepare(await verifyTextEvent(site,row.event)));historyPublished[row.localKey]=true;}
         seen[row.localKey]=true;
       }
       if(adapter.snapshotCards){for(const text of await adapter.snapshotCards()){
@@ -106,7 +106,7 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
         if(Object.hasOwn(state.profile,field)&&state.profile[field]!==hashes[field])
           outbox.push(await transport.prepare(await makeProfileEvent({site,conversation,field,value})));
       }
-      state={...state,seen,identities,seenCards,profile:hashes,outbox};
+      state={...state,seen,identities,seenCards,profile:hashes,outbox,historyPublished};
       await journal.write(state); // durable before network
       let sent=0,received=0;
       while(state.outbox.length) {
@@ -117,6 +117,7 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       }
       // Each conversation has a separate journal/cursor. Other conversations are ignored
       // here, never consumed on behalf of their own journal.
+      let caughtUp=false;
       for(let page=0;page<5;page++) {
         const result=await transport.pull(state.cursor);
         for(const entry of result.events) {
@@ -175,9 +176,40 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
           await journal.write(state); // advance only after durable apply
           if(applied.inserted)received++;
         }
-        if(!result.hasMore)break;
+        if(!result.hasMore){caughtUp=true;break;}
       }
-      return {sent,received,cursor:state.cursor,conflicts:state.conflicts||0};
+      // Old enrollment marked existing local history as seen without uploading it.
+      // Repair only currently present, unchanged, supported messages, never a
+      // historical snapshot of a deleted row. Pull first to honor cloud tombstones.
+      // A batch is durably queued before transmission, just like normal messages.
+      if(repairHistory&&caughtUp&&!state.historyRepairV1){
+        const present=await snapshot(),published={...state.historyPublished},pending=[];
+        let remaining=0;
+        for(const row of present){
+          if(published[row.localKey])continue;
+          const id=row.event.messageId,original=state.identities?.[row.localKey];
+          if((row.remote&&!row.historicalAlias)||original!==id||
+             row.originId&&row.originId!==id||state.tombstones?.[id]){
+            published[row.localKey]=true;continue;
+          }
+          if(pending.length>=40){remaining++;continue;}
+          pending.push(await transport.prepare(await verifyTextEvent(site,row.event)));
+          published[row.localKey]=true;
+        }
+        state={...state,historyPublished:published,historyRepairV1:remaining===0,
+          outbox:[...state.outbox,...pending]};
+        await journal.write(state);
+        while(state.outbox.length){
+          await transport.publish(state.outbox[0]);
+          state={...state,outbox:state.outbox.slice(1)};
+          await journal.write(state);sent++;
+        }
+        // Avoid retaining a second per-message index once the backfill is done.
+        if(state.historyRepairV1&&Object.keys(state.historyPublished||{}).length){
+          state={...state,historyPublished:{}};await journal.write(state);
+        }
+      }
+      return {sent,received,cursor:state.cursor,conflicts:state.conflicts||0,historyRepairPending:repairHistory&&!state.historyRepairV1};
     });
   }
   async function mutate(sourceId,op,value){
