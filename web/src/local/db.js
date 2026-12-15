@@ -942,6 +942,8 @@ export async function initDb() {
     lastInitWarning = '本地数据文件已损坏且无法恢复，已为你重建一个空白账户。此前的数据无法自动找回——请尽快从「设置 → 云端备份 → 从云端恢复」恢复。'
   }
   await buildFreshDb(SQL)
+  // Only a confirmed brand-new browser database in this page lifetime can auto-restore.
+  if(!hadData&&!idbFailed&&!NATIVE)freshRestoreBaseline=freshRestoreFingerprint();
   setDbProgress(100)
   return db
 }
@@ -1054,6 +1056,29 @@ export async function restoreDbBytes(bytes) {
 // Native auto-backup must not read a partially restored or reloading database.
 export function canAutoBackup() {
   return !!state.raw && !state.importing && !state.inTx && !reloading
+}
+
+let freshRestoreBaseline=null;
+function freshRestoreFingerprint(){
+  if(!state.raw||state.importing||state.inTx||reloading)return null;
+  const rows=state.raw.exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
+  const tables=rows[0]?.values||[];
+  const result=[];
+  for(const [name] of tables){
+    if(!/^[a-z_][a-z_0-9]*$/i.test(name))return null;
+    const count=state.raw.exec('SELECT COUNT(*) FROM "'+name+'"')[0]?.values?.[0]?.[0];
+    if(count>500)return null;
+    result.push([name,state.raw.exec('SELECT * FROM "'+name+'" ORDER BY rowid')]);
+  }
+  return JSON.stringify(result);
+}
+export function freshRestoreGuard(){
+  if(!freshRestoreBaseline)return null;
+  try{return freshRestoreFingerprint()===freshRestoreBaseline?'confirmed-pristine-v1':null;}catch(_){return null;}
+}
+export function consumeFreshRestoreGuard(){
+  if(!freshRestoreGuard())return false;
+  freshRestoreBaseline=null;return true;
 }
 
 export const dbReady = initDb()

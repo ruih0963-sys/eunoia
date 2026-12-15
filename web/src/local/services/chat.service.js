@@ -402,6 +402,32 @@ function drawMergedForMember(dbRef, groupId, memberId, n) {
 
 function scheduleReply(dbRef, contactId, collectSourceId = null) {
   const d = dbRef || db;
+  const controller = typeof window !== 'undefined' ? window.AmoretTextSyncAuto : null;
+  if (!controller?.managed() || collectSourceId == null) {
+    return scheduleReplyLocal(d, contactId, collectSourceId);
+  }
+  const source = d.prepare('SELECT id,contact_id,sender,content_type,text,created_at,quote_id FROM chat_messages WHERE id=?').get(collectSourceId);
+  const contact = d.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(contactId);
+  if (!source || !contact || source.contact_id !== contactId || source.sender !== 'me') return;
+  // Local user sends of other message types still use the original scheduler.
+  // Remote inserts bypass this service, so they do not trigger a second reply.
+  if(contact.kind !== 'person'||source.content_type !== 'text'||source.quote_id!=null||typeof source.text!=='string'||!source.text.trim())
+    return scheduleReplyLocal(d,contactId,collectSourceId);
+  const localScope=JSON.stringify([contact.id,contact.created_at,contact.kind]);
+  const cfg=controller.configuration();
+  const scope=cfg&&cfg.contactId===contactId&&(cfg.localScope||cfg.conversation)===localScope?cfg.conversation:localScope;
+  const identity=[scope,String(source.id),source.created_at*1000,source.sender,source.text];
+  const valid=()=>{
+    const c=d.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(contactId);
+    const m=d.prepare('SELECT id,sender,text,created_at,contact_id FROM chat_messages WHERE id=?').get(collectSourceId);
+    return !!c&&JSON.stringify([c.id,c.created_at,c.kind])===localScope&&!!m&&m.contact_id===source.contact_id&&m.sender===source.sender&&m.text===source.text&&m.created_at===source.created_at;
+  };
+  controller.queueReply(identity,{id:String(source.id),time:source.created_at*1000},()=>scheduleReplyLocal(d,contactId,collectSourceId),valid)
+    .catch(e=>{console.warn('[amoret reply guard]',e); notification.broadcast('typing',{contactId,typing:false});});
+}
+
+function scheduleReplyLocal(dbRef, contactId, collectSourceId = null) {
+  const d = dbRef || db;
   const st = ensureContactSettings(contactId, d);
   if (!st) return;
   // 已拉黑：收不到对方的消息（不再生成回复），但对方仍会"看"我发的消息——
@@ -1580,6 +1606,13 @@ function contactName(cid) {
   }
 }
 function proactiveTick(opts = {}) {
+  const controller=typeof window !== 'undefined' ? window.AmoretTextSyncAuto : null;
+  if(!controller?.managed())return proactiveTickLocal(opts);
+  controller.background(['ashveil','proactive-tick'],60000,()=>proactiveTickLocal(opts),()=>db.ready)
+    .catch(e=>console.warn('[amoret proactive guard]',e));
+}
+
+function proactiveTickLocal(opts = {}) {
   const suppressBackfill = !!opts.suppressBackfill
   try {
     const rows = db.prepare("SELECT id FROM contacts WHERE kind != 'group'").all();
@@ -1706,3 +1739,16 @@ export {
   upgradePseudoVoices,
   upgradeAllPseudoVoices,
 };
+
+// Revalidate the original locally sent message before recovering an offline reply.
+export async function resolveAmoretReply(task,c) {
+  const {claimKey}=await import('../../utils/amoret-reply-claims.mjs');
+  const id=Number(task.source.id), contactId=Number(c.contactId);
+  const read=()=>db.prepare('SELECT id,contact_id,sender,content_type,text,created_at,quote_id,recalled FROM chat_messages WHERE id=?').get(id);
+  const source=read();
+  if(!source||source.contact_id!==contactId||source.sender!=='me'||source.content_type!=='text'||source.quote_id!=null||source.recalled||source.created_at*1000!==task.source.time)return null;
+  const identity=[c.conversation,String(id),task.source.time,source.sender,source.text];
+  if(await claimKey('reply',identity)!==task.claimKey)return null;
+  return {valid:()=>{const m=read();return !!m&&m.contact_id===contactId&&m.sender==='me'&&!m.recalled&&m.quote_id==null&&m.text===source.text&&m.created_at===source.created_at;},
+    run:()=>scheduleReplyLocal(db,contactId,id)};
+}

@@ -12,6 +12,7 @@ export {
   recallMessage,
   deleteMessage,
   favoriteMessage,
+  removeMessageFavorite,
   claimRedPacket,
   returnRedPacket,
   claimGroupRedPacket,

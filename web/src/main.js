@@ -81,7 +81,7 @@ if (isWebView()) {
 // Amoret: expose only the existing full-export format, on request from its local bridge.
 // No automatic upload, timer, download dialog or restore is triggered by the website.
 {
-  window.__amoretBuildBackupBlob = async () => {
+  window.__amoretBuildBackupBlob = async (userId=null) => {
     await dbReady
     if (!canAutoBackup()) throw new Error('数据库尚未就绪或正在导入')
     const [{ buildBackup, validateBackup }, { streamBackupChunks }] = await Promise.all([
@@ -89,6 +89,21 @@ if (isWebView()) {
     ])
     if (!canAutoBackup()) throw new Error('数据库正在恢复，请稍后再试')
     const data = buildBackup({ type: 'full' })
+    const sync=window.AmoretTextSyncAuto?.configuration();
+    if(sync&&sync.userId===userId){
+      const localScope=sync.localScope||sync.conversation;
+      const {createSyncJournal}=await import('./utils/amoret-sync-journal.mjs');
+      const {validateCheckpoint,checkpointRowsMatch}=await import('./utils/amoret-sync-checkpoint.mjs');
+      const journal=await createSyncJournal({userId,site:'ashveil',conversation:sync.conversation}).read();
+      if(!journal)throw Error('同步进度尚未保存，稍后备份');
+      const mappings=syncDb.prepare('SELECT * FROM amoret_text_sync_map WHERE contact_id=?').all(sync.contactId);
+      const aliases=syncDb.prepare('SELECT l.* FROM amoret_legacy_source_ids l JOIN amoret_text_sync_map m ON m.local_id=l.local_id WHERE m.contact_id=?').all(sync.contactId);
+      const identity={userId,site:'ashveil',contactId:sync.contactId,localScope,conversation:sync.conversation};
+      const checkpoint=validateCheckpoint({version:1,...identity,journal,mappings,aliases},identity);
+      if(!checkpointRowsMatch(checkpoint,data.tables.chat_messages))throw Error('备份与同步映射不一致，稍后重试');
+      data.scope.amoretCheckpoint=checkpoint;
+      if(localScope!==sync.conversation)data.scope.amoretLegacyIdentity={version:1,contactId:sync.contactId,localScope,conversation:sync.conversation};
+    }
     const error = validateBackup(data)
     if (error) throw new Error(error)
     if (!Array.isArray(data.tables.contacts) || !Array.isArray(data.tables.chat_messages)) {
@@ -100,4 +115,211 @@ if (isWebView()) {
   }
 }
 
-window.AmoretBackup.start(() => window.__amoretBuildBackupBlob())
+window.AmoretBackup.start(userId => window.__amoretBuildBackupBlob(userId))
+
+// Explicit development pilot; no auto-enrollment, timers or production activation.
+window.AmoretTextSyncPilot = Object.freeze({
+  async run(action,contactId,expected=null,mutation=null) {
+    if (!['enroll','ensureEnrollment','syncOnce','mutate','mutateCard'].includes(action)) throw Error('Invalid pilot action')
+    await dbReady
+    if (!canAutoBackup()) throw Error('Database not ready')
+    const [{default:db,flushNow},{createAshveilTextAdapter},{createTextSyncCycle},{createSyncJournal},{useChatStore}] = await Promise.all([
+      import('./local/db.js'), import('./utils/amoret-ashveil-adapter.mjs'),
+      import('./utils/amoret-text-sync.mjs'), import('./utils/amoret-sync-journal.mjs'), import('./stores/chat.js')
+    ])
+    return window.AmoretBackup.withSyncTransport(async ({transport,userId,site}) => {
+      if(site!=='ashveil'||(expected&&expected.userId!==userId))throw Error('Wrong site or account')
+      const id=Number(contactId)
+      if(!canAutoBackup())throw Error('Database not ready')
+      const c=db.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(id)
+      if(!c||c.kind!=='person')throw Error('Select an existing single-person contact')
+      const localScope=JSON.stringify([c.id,c.created_at,c.kind])
+      if(expected&&(expected.localScope||expected.conversation)!==localScope)throw Error('Contact changed')
+      const conversation=expected?.conversation||localScope
+      const adapter=createAshveilTextAdapter({db,contactId:id,canonicalConversation:conversation,isReady:canAutoBackup,flush:flushNow,
+        onApplied:async(cid,messageId,op)=>{
+          const store=useChatStore()
+          if(op==='delete')store.remove(cid,messageId);
+          if(store.messagesByContact[cid])await store.syncFromServer(cid)
+        }
+      })
+      const journal=createSyncJournal({userId,site,conversation})
+      const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal})
+      if(action==='mutate')return cycle.mutate(mutation.id,mutation.op,mutation.value)
+      if(action==='mutateCard')return cycle.mutateCard(mutation.text,mutation.replacement)
+      if(action==='ensureEnrollment'){
+        if(await journal.read())return {existing:true};
+        const verified=amoretVerifiedLegacy;
+        if(expected?.checkpointRestore){
+          const v=amoretVerifiedCheckpoint;
+          if(!v||v.cp.userId!==userId||v.cp.contactId!==id||v.cp.conversation!==conversation||v.cp.localScope!==localScope)throw Error('Checkpoint not verified');
+          const {sameMessageBaseline,ashveilBaseline}=await import('./utils/amoret-auto-enroll.mjs');
+          const validate=()=>canAutoBackup()&&amoretContactScope(id)===localScope&&sameMessageBaseline(db.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(id),v.remote,ashveilBaseline);
+          await adapter.restoreCheckpoint(v.cp,validate);
+          await journal.write(v.cp.journal);
+          amoretVerifiedCheckpoint=null;
+          return {restored:true,cursor:v.cp.journal.cursor};
+        }
+        if(expected?.legacyMigration){
+          if(!verified||verified.conversation!==conversation||verified.localScope!==localScope||verified.contactId!==id)throw Error('Legacy migration not verified');
+          const {matchAshveilLegacy}=await import('./utils/amoret-auto-enroll.mjs');
+          const validate=()=>{
+            if(!canAutoBackup())return false;
+            const contact=db.prepare('SELECT * FROM contacts WHERE id=?').get(id);
+            const local=db.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(id);
+            const match=matchAshveilLegacy(contact,verified.remoteContact,local,verified.remoteRows);
+            return !!match&&JSON.stringify(match.pairs)===JSON.stringify(verified.pairs);
+          };
+          if(!validate())throw Error('Legacy history changed before enrollment');
+          await adapter.seedLegacy(verified.pairs,verified.remoteRows,validate);
+          if(!validate())throw Error('Legacy history changed during enrollment');
+        }else if(conversation!==localScope)throw Error('Canonical contact not verified');
+        return cycle.enroll();
+      }
+      return action==='enroll'?cycle.enroll():cycle.tick()
+    },{localOnly:action==='mutate'||action==='mutateCard'})
+  }
+})
+
+import {createPilotController} from './utils/amoret-sync-controller.mjs'
+import syncDb from './local/db.js'
+let amoretVerifiedLegacy=null,amoretVerifiedCheckpoint=null;
+function amoretContactScope(id) {
+  if(!canAutoBackup())return null
+  const c=syncDb.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(Number(id))
+  if(!c||c.kind!=='person'||!Number.isSafeInteger(c.created_at)||c.created_at<=0)return null
+  return JSON.stringify([c.id,c.created_at,c.kind])
+}
+window.AmoretTextSyncAuto=createPilotController({
+  site:'ashveil',access:fn=>window.AmoretBackup.withSyncTransport(fn),
+  prepare:async selection=>{
+    const id=typeof selection==='object'?selection.contactId:selection;
+    await dbReady
+    const localScope=amoretContactScope(id)
+    if(!localScope)throw Error('Select an existing restored contact')
+    return window.AmoretBackup.withSyncTransport(({userId})=>{
+      const old=window.AmoretTextSyncAuto?.configuration();
+      if(typeof selection!=='object'&&old&&old.userId===userId&&old.contactId===Number(id)&&(old.localScope||old.conversation)===localScope)
+        return {...old,localScope};
+      if(typeof selection==='object'){
+        if(selection.userId!==userId||(selection.localScope||selection.conversation)!==localScope)throw Error('自动同步联系人发生变化');
+        if(selection.checkpointRestore){
+          const v=amoretVerifiedCheckpoint;
+          if(!v||v.cp.userId!==userId||v.cp.contactId!==Number(id)||v.cp.localScope!==localScope||v.cp.conversation!==selection.conversation)throw Error('Checkpoint identity not verified');
+          return {userId,conversation:v.cp.conversation,localScope,contactId:Number(id),checkpointRestore:true};
+        }
+        if(selection.legacyMigration){
+          const v=amoretVerifiedLegacy;
+          if(!v||v.localScope!==localScope||v.conversation!==selection.conversation||v.contactId!==Number(id))throw Error('旧会话映射未验证');
+          return {userId,conversation:v.conversation,localScope,contactId:Number(id),legacyMigration:true};
+        }
+        if(selection.conversation!==localScope)throw Error('自动同步联系人发生变化');
+      }
+      return {userId,conversation:localScope,localScope,contactId:Number(id)};
+    })
+  },
+  isCurrent:c=>amoretContactScope(c.contactId)===(c.localScope||c.conversation),
+  resolveReply:async(task,c)=>(await import('./local/services/chat.service.js')).resolveAmoretReply(task,c),
+  run:(action,c)=>window.AmoretTextSyncPilot.run(action,c.contactId,c)
+})
+dbReady.then(()=>window.AmoretTextSyncAuto.resume()).catch(e=>console.warn('[amoret auto sync]',e))
+
+window.AmoretSyncContacts=async()=>{
+  await dbReady;
+  if(!canAutoBackup())throw Error('聊天数据库尚未准备好');
+  return syncDb.prepare("SELECT id,name FROM contacts WHERE kind='person' AND created_at>0 ORDER BY name,id").all();
+};
+
+window.AmoretSyncMutate=async(id,op,value)=>{
+ const c=window.AmoretTextSyncAuto?.configuration();
+ if(!c||!canAutoBackup())return false;
+ const message=syncDb.prepare('SELECT contact_id FROM chat_messages WHERE id=?').get(Number(id));
+ if(!message||Number(message.contact_id)!==Number(c.contactId))return false;
+ const result=await window.AmoretTextSyncPilot.run('mutate',c.contactId,c,{id,op,value});
+ if(result.queued)window.AmoretTextSyncAuto.syncNow();
+ return !!result.queued;
+};
+
+/* First-login recovery: full validated backup only, same-page pristine database only.
+ * Never merge automatically into an established installation. */
+window.AmoretFreshRestore={
+  async eligible(){
+    await dbReady;
+    return (await import('./local/db.js')).freshRestoreGuard();
+  },
+  async validate(p){
+    const {validateBackupFile}=await import('./local/api.js');
+    return p?.app==='eunoia'&&p.scope?.type==='full'&&Array.isArray(p.tables?.contacts)&&p.tables.contacts.length>0&&Array.isArray(p.tables?.chat_messages)&&!validateBackupFile(p);
+  },
+  async restore(p,guard){
+    const {freshRestoreGuard,consumeFreshRestoreGuard,flushNow}=await import('./local/db.js');
+    const {importBackup}=await import('./local/api.js');
+    const {stopTicks,startTicks}=await import('./local/ticks.js');
+    if(guard!=='confirmed-pristine-v1'||freshRestoreGuard()!==guard)throw Error('本机数据发生变化，已取消自动恢复');
+    // Stop autonomous local writers during the import; the login panel already blocks ordinary clicks.
+    stopTicks();
+    try{
+      if(!consumeFreshRestoreGuard())throw Error('本机数据发生变化');
+      if(!await flushNow())throw Error('无法保存导入前本机状态');
+      const result=await importBackup(p,'overwrite');
+      if(!result?.ok)throw Error('历史数据恢复失败');
+      return {ok:true};
+    }catch(e){startTicks();throw e;}
+  },
+  afterRestore(){location.reload();}
+};
+
+window.AmoretFreshRestore.matchScope=async (payload,provenance=null)=>{
+  await dbReady;
+  amoretVerifiedLegacy=null;amoretVerifiedCheckpoint=null;
+  if(!canAutoBackup()||payload?.app!=='eunoia'||payload.scope?.type!=='full'||!Array.isArray(payload.tables?.contacts)||!Array.isArray(payload.tables?.chat_messages))return null;
+  const {sameMessageBaseline,ashveilBaseline,matchAshveilLegacy}=await import('./utils/amoret-auto-enroll.mjs');
+  if(payload.scope.amoretCheckpoint!==undefined){
+    // Only an exact snapshot restored by the guarded fresh-device importer
+    // can transfer a cursor. An existing device must not skip its own events.
+    if(!provenance?.restoredHere||!provenance.userId)return null;
+    const raw=payload.scope.amoretCheckpoint;
+    const {validateCheckpoint,checkpointRowsMatch}=await import('./utils/amoret-sync-checkpoint.mjs');
+    const localScope=amoretContactScope(raw?.contactId);
+    if(!localScope)return null;
+    const cp=validateCheckpoint(raw,{userId:provenance.userId,site:'ashveil',contactId:raw.contactId,localScope,conversation:raw.conversation});
+    const remote=payload.tables.chat_messages.filter(m=>m.contact_id===cp.contactId);
+    const local=syncDb.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(cp.contactId);
+    if(!sameMessageBaseline(local,remote,ashveilBaseline)||!checkpointRowsMatch(cp,syncDb.prepare('SELECT * FROM chat_messages').all()))return null;
+    amoretVerifiedCheckpoint={cp,remote};
+    return {contactId:cp.contactId,localScope,conversation:cp.conversation,checkpointRestore:true};
+  }
+  if(payload.scope.amoretLegacyIdentity!==undefined)return null;
+  const matches=[];
+  const localContacts=syncDb.prepare("SELECT * FROM contacts WHERE kind='person'").all();
+  for(const c of payload.tables.contacts){
+    if(c.kind!=='person'||!Number.isSafeInteger(c.id)||!Number.isSafeInteger(c.created_at)||c.created_at<=0)continue;
+    const remote=payload.tables.chat_messages.filter(m=>m.contact_id===c.id);
+    for(const localContact of localContacts){
+      if(localContact.name!==c.name)continue;
+      const local=syncDb.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(localContact.id);
+      const localScope=amoretContactScope(localContact.id),conversation=JSON.stringify([c.id,c.created_at,c.kind]);
+      if(localScope===conversation&&sameMessageBaseline(local,remote,ashveilBaseline)){
+        matches.push({contactId:localContact.id,localScope,conversation});continue;
+      }
+      const legacy=matchAshveilLegacy(localContact,c,local,remote);
+      if(legacy)matches.push({...legacy,legacyMigration:true,remoteContact:c,remoteRows:remote});
+    }
+  }
+  const nonempty=matches.filter(m=>syncDb.prepare('SELECT id FROM chat_messages WHERE contact_id=? LIMIT 1').get(m.contactId));
+  const eligible=nonempty.length?nonempty:matches;
+  if(eligible.length!==1)return null;
+  const match=eligible[0];
+  if(match.legacyMigration)amoretVerifiedLegacy=match;
+  return {contactId:match.contactId,localScope:match.localScope,conversation:match.conversation,legacyMigration:!!match.legacyMigration};
+};
+
+window.AmoretSyncCardChange=async(id,replacement=null)=>{
+ const c=window.AmoretTextSyncAuto?.configuration();
+ if(!c||!canAutoBackup())return false;
+ const row=syncDb.prepare("SELECT content,owner_contact_id FROM cards WHERE id=? AND scope='contact' AND category='main' AND group_id IS NULL AND coalesce(asset_path,'')='' AND coalesce(blocked,0)=0").get(Number(id));
+ if(!row||Number(row.owner_contact_id)!==Number(c.contactId))return false;
+ const result=await window.AmoretTextSyncPilot.run('mutateCard',c.contactId,c,{text:row.content,replacement});
+ if(result.queued)window.AmoretTextSyncAuto.syncNow();
+ return !!result.queued;
+};

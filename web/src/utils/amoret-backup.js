@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   if (window.AmoretBackup) return;
-  const SITE = location.pathname.startsWith('/eunoia') ? 'ashveil' : 'acheron';
+  const SITE = 'ashveil'; // Repository identity, independent of URL or WebView base path.
   const NAME = SITE === 'ashveil' ? 'Ashveil' : 'Acheron';
   const BASE = 'https://rosjyifyitywdwolxlso.supabase.co';
   const APIKEY = 'sb_publishable_dYHgX-kmIQckkV9SGmgCPw_oonYEXQW';
@@ -143,17 +143,84 @@
   }
   function snapshots(rows) {return rows.filter(x=>/^\d{13}-[a-f0-9]{32}-[a-f0-9]{32}\.amr$/.test(x.name)).sort((a,b)=>b.name.localeCompare(a.name));}
   const randomId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+  // Automatic restore is restricted to the site's verified fresh-install adapter.
+  // It never falls back to the normal overwrite importer on an existing device.
+  // Do not start automatic enrollment or backup while restore is preparing
+  // a database reload. Keep the guard until navigation on success.
+  let restoring=false, restoreNeedsReload=false;
+  async function firstRestore(){
+    if(!window.AmoretFreshRestore)return {state:'adapter-not-ready'};
+    if(restoring||restoreNeedsReload)return {state:'restore-in-progress'};
+    restoring=true;
+    try{
+      const {recoverFirstLogin}=await import('./amoret-first-restore.mjs');
+      const outcome=await lock(async()=>{
+      const c=await refresh(await config());
+      const siteAdapter=window.AmoretFreshRestore;
+      const result=await recoverFirstLogin({
+        eligible:()=>siteAdapter.eligible(),alreadyDone:async()=>!!(await config())?.firstRestore,
+        loadLatest:async()=>{
+          const row=snapshots(await list(c))[0];if(!row)return null;
+          const path=c.session.user.id+'/'+SITE+'/'+row.name;
+          const blob=await unseal(await download(c,path),c.key,path);
+          if(blob.size>100*1024*1024)throw Error('备份过大，需手动恢复');
+          return {name:row.name,payload:JSON.parse((await blob.text()).replace(/^\uFEFF/,''))};
+        },
+        validate:p=>siteAdapter.validate(p),restore:(p,guard)=>siteAdapter.restore(p,guard),
+        markDone:async name=>{const latest=await config();if(latest?.session.user.id!==c.session.user.id)throw Error('账户已变化');await persist({...latest,firstRestore:name});}
+      });
+      if(result.state==='restored')restoreNeedsReload=true;
+      return result;
+    });
+    return outcome;
+    }finally{restoring=false;}
+  }
+  let autoEnrolling=false;
+  // Default activation is safe only for a conversation whose identity and
+  // baseline match an authenticated backup. Never auto-enroll an unrelated
+  // local conversation or silently override an explicit pause/disable.
+  async function maybeAutoSync(){
+    const ctl=window.AmoretTextSyncAuto, siteAdapter=window.AmoretFreshRestore;
+    if(restoring||restoreNeedsReload||autoEnrolling||!ctl?.autoEligible()||!siteAdapter?.matchScope)return {state:'not-eligible'};
+    autoEnrolling=true;
+    try{
+      const snapshot=await lock(async()=>{
+        if(restoring||restoreNeedsReload)return null;
+        let c=await config();if(!c?.key||!c.session)return null;
+        c=await refresh(c);
+        const rows=snapshots(await list(c));
+        const row=(c.firstRestore&&rows.find(x=>x.name===c.firstRestore))||rows[0];
+        if(!row)return null;
+        const path=c.session.user.id+'/'+SITE+'/'+row.name;
+        const blob=await unseal(await download(c,path),c.key,path);
+        if(blob.size>100*1024*1024)throw Error('备份过大，无法自动验证同步范围');
+        return {userId:c.session.user.id,restoredHere:c.firstRestore===row.name,payload:JSON.parse((await blob.text()).replace(/^\uFEFF/,''))};
+      });
+      if(restoring||restoreNeedsReload)return {state:'restore-in-progress'};
+      if(!snapshot)return {state:'no-backup'};
+      const selection=await siteAdapter.matchScope(snapshot.payload,{userId:snapshot.userId,restoredHere:snapshot.restoredHere});
+      if(!selection)return {state:'baseline-not-matched'};
+      if(restoring||restoreNeedsReload||!ctl.autoEligible())return {state:'not-eligible'};
+      const current=await config();
+      if(restoring||restoreNeedsReload)return {state:'restore-in-progress'};
+      if(current?.session.user.id!==snapshot.userId)return {state:'account-changed'};
+      const ok=await ctl.autoStart({...selection,userId:snapshot.userId});
+      if(ok)notice('已自动开启双设备同步');
+      return {state:ok?'started':'not-eligible'};
+    }finally{autoEnrolling=false;}
+  }
   async function runBackup(manual=false) {
-    if(busy || !adapter) return;
+    if(busy || restoring || restoreNeedsReload || !adapter) return;
     busy=true;
     try {await lock(async()=>{
+      if(restoring||restoreNeedsReload)return;
       let c=await config();
       if(!c || !c.key || (!manual&&!c.enabled)) return;
       if(!manual && (Date.now()-(c.lastAttempt||0)<300000 || Date.now()-(c.lastSuccess||0)<DAY)) return;
       c=await refresh(c);
       c={...c,lastAttempt:Date.now()};await persist(c);
       notice('正在读取本地备份，请勿关闭页面');
-      const blob=await adapter();
+      const blob=await adapter(c.session.user.id);
       if(!(blob instanceof Blob)||blob.size<20) throw new Error('本地备份未准备好');
       // The key was checked at login. Check again before upload to prevent mixed passphrases.
       await verifyKey(c);
@@ -222,7 +289,7 @@
     panel.replaceChildren();
     const h=document.createElement('h3');h.textContent=NAME+' · 备份与同步';h.style.margin='0 0 10px';
     panel.append(h,button('关闭',()=>{if(panel){panel.parentElement.remove();panel=null;statusEl=null;}}),
-      paragraph('云端仅保存加密备份。两端使用同一账户、同一加密口令即可下载恢复文件。此版本不自动合并或覆盖聊天记录。'));
+      paragraph('云端保存加密备份与明确开启的同步事件。两端使用同一账户、同一加密口令。备份恢复与增量同步相互独立。'));
     statusEl=paragraph(c?(c.lastError?'上次备份失败：'+c.lastError:c.lastSuccess?'上次成功：'+new Date(c.lastSuccess).toLocaleString():'尚未备份'):'尚未登录');
     statusEl.setAttribute('role','status');panel.append(statusEl);
     if(!c) {
@@ -238,6 +305,8 @@
         await authorizeAccount(s,invite.value);
         const next={session:s,key:await derive(pass.value,s.user.id),device:randomId(),enabled:false,lastSuccess:0,lastAttempt:0,lastError:''};
         await verifyKey(next);await persist(next);pwd.value='';pass.value='';invite.value='';await render();
+        try{const r=await firstRestore();if(r.state==='restored'){notice('历史记录已自动恢复');window.AmoretFreshRestore?.afterRestore?.();return;}else if(r.state==='existing-local-data'||r.state==='local-changed')notice('本机已有数据，已保留原记录，不自动覆盖。');}catch(e){notice('自动恢复未完成：'+readable(e));}
+        try{await maybeAutoSync();}catch(e){notice('自动同步暂未开启：'+readable(e));}
       })));
       return;
     }
@@ -247,24 +316,83 @@
     toggle.onchange=()=>{const want=toggle.checked;if(busy){toggle.checked=!want;notice('备份任务进行中，请稍后修改');return;}
       perform(async()=>{await lock(async()=>{const latest=await config();if(!latest)throw new Error('请重新登录');await persist({...latest,enabled:want});});notice(want?'自动备份已开启':'自动备份已关闭');}).then(()=>{if(want)runBackup();});
     };
+    const syncBox=document.createElement('section');
+    syncBox.style.cssText='border-top:1px solid #d7b0c3;margin-top:12px;padding-top:12px';
+    const syncTitle=document.createElement('h4');syncTitle.textContent='双设备同步（试验版）';syncBox.append(syncTitle);
+    syncBox.append(paragraph('登录后会自动检查同一份备份与会话身份，确认匹配时自动开启；不匹配时保留本地记录。暂停或关闭后不会自动开启。'));
+    const syncStatus=paragraph('读取同步状态…');syncStatus.setAttribute('role','status');syncBox.append(syncStatus);
+    const selection=document.createElement('select');selection.style.cssText='width:100%;padding:8px;margin:6px 0;border:1px solid #d7b0c3;border-radius:8px;background:#fff;color:#352330';
+    let selectedReady=SITE==='acheron';
+    if(SITE==='ashveil'){
+      const placeholder=document.createElement('option');placeholder.value='';placeholder.textContent='选择已恢复的单聊联系人';selection.append(placeholder);syncBox.append(selection);
+      try{
+        const choices=await window.AmoretSyncContacts?.()||[];
+        for(const item of choices){const option=document.createElement('option');option.value=String(item.id);option.textContent=item.name||'联系人 '+item.id;selection.append(option);}
+        selection.onchange=()=>{selectedReady=!!selection.value;updateSync();};
+      }catch(e){syncStatus.textContent=readable(e);}
+    }
+    const ctl=()=>window.AmoretTextSyncAuto;
+    const syncAction=async fn=>{try{if(!ctl())throw Error('同步模块尚未准备好');await fn(ctl());}catch(e){notice(readable(e));}finally{updateSync();}};
+    const enableBtn=button('开启自动同步',()=>syncAction(async x=>{
+      if(!selectedReady&&!x.configuration())throw Error('请选择联系人');
+      const previous=x.configuration();
+      if(!previous&&!confirm('确认手机和电脑已从同一份备份恢复？此试验版不会自动合并旧记录。'))return;
+      await x.start(SITE==='ashveil'?Number(previous?.contactId||selection.value):undefined);
+    }));
+    const pauseBtn=button('暂停同步',()=>syncAction(x=>x.pause()));
+    const nowBtn=button('立即同步',()=>syncAction(x=>x.syncNow()));
+    const offBtn=button('关闭同步',()=>syncAction(x=>{
+      if(confirm('关闭后，本机将恢复独立聊天；未同步内容与回复任务不会被删除。确认关闭？'))x.disable();
+    }));
+    syncBox.append(enableBtn,pauseBtn,nowBtn,offBtn,paragraph('支持普通文字、部分字卡、小型内嵌媒体和部分设置。群聊及大文件尚未同步。'));
+    function updateSync(){
+      try{
+        const x=ctl();if(!x){syncStatus.textContent='同步模块正在加载';enableBtn.disabled=true;return;}
+        const st=x.status(),cfg=x.configuration();
+        const names={off:'未运行',ready:'已启用',syncing:'正在同步',offline:'离线，等待联网',retry:'暂时失败，自动重试'};
+        syncStatus.textContent=(cfg?.paused?'已暂停':names[st.state]||st.state)+(st.lastSuccess?' · 上次成功 '+new Date(st.lastSuccess).toLocaleTimeString():'')+
+          ' · 待回复 '+st.replies.pending+' · 待核对 '+st.replies.uncertain+(st.error?' · '+st.error:'');
+        enableBtn.textContent=cfg?'恢复自动同步':'开启自动同步';enableBtn.disabled=st.enabled||(!selectedReady&&!cfg);pauseBtn.disabled=!st.enabled;nowBtn.disabled=!st.enabled||st.busy;offBtn.disabled=!cfg;
+        if(SITE==='ashveil'){selection.disabled=!!cfg;if(cfg)selection.value=String(cfg.contactId);}
+      }catch(e){syncStatus.textContent=readable(e);enableBtn.disabled=true;}
+    }
+    panel.append(syncBox);updateSync();
+    const syncTimer=setInterval(()=>{if(!syncBox.isConnected){clearInterval(syncTimer);return;}updateSync();},1000);
     const target=document.createElement('div');
     panel.append(lab,paragraph('每台设备最多保留5个成功版本、最长30天（至少保留最新一个）。单个压缩加密文件上限45MB。失败不会删除旧版本。'),
       button('立即备份',()=>runBackup(true)),button('查看云端备份',()=>perform(()=>backupList(target))),
-      button('退出本机账户',()=>perform(async()=>{await lock(()=>store('delete'));current=null;await render();})),target);
+      button('退出本机账户',()=>perform(async()=>{window.AmoretTextSyncAuto?.pause();await lock(()=>store('delete'));current=null;await render();})),target);
   }
   async function open() {
     if(panel)return;
     const shade=document.createElement('div');shade.style.cssText='position:fixed;inset:0;z-index:2147483646;background:#0006;display:flex;align-items:center;justify-content:center;padding:14px;box-sizing:border-box';
-    panel=document.createElement('div');panel.style.cssText='width:min(460px,100%);max-height:85vh;overflow:auto;background:#fff7fa;color:#352330;border-radius:18px;padding:18px;box-sizing:border-box;font:15px/1.5 system-ui,sans-serif;box-shadow:0 10px 40px #0003';
+    panel=document.createElement('div');panel.id='amoret-backup-panel';panel.setAttribute('role','dialog');panel.setAttribute('aria-label',NAME+' · 备份与同步');panel.setAttribute('aria-modal','true');panel.style.cssText='width:min(460px,100%);max-height:85vh;overflow:auto;background:#fff7fa;color:#352330;border-radius:18px;padding:18px;box-sizing:border-box;font:15px/1.5 system-ui,sans-serif;box-shadow:0 10px 40px #0003';
     shade.append(panel);document.body.append(shade);try{await render();}catch(e){panel.append(paragraph(readable(e)),button('关闭',()=>{shade.remove();panel=null;statusEl=null;}));}
   }
   function start(build) {
     adapter=build;if(started)return;started=true;
     // Only opt-in users are scheduled. Never navigate, reload, restore or touch chat state.
+    setTimeout(()=>maybeAutoSync().catch(e=>console.warn('[amoret automatic enrollment]',e)),5000);
     setTimeout(()=>runBackup(),30000);
     setInterval(()=>runBackup(),300000);
     window.addEventListener('online',()=>runBackup());
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)runBackup();});
   }
-  window.AmoretBackup={open,start};
+  // Explicit pilot only: reuse the authenticated backup account/key without exporting secrets.
+  async function withSyncTransport(fn,{localOnly=false}={}) {
+    if(typeof fn!=='function')throw Error('Invalid sync callback');
+    if(!navigator.locks || !navigator.locks.request)throw Error('Cross-tab locking is required for sync');
+    return lock(async()=>{
+      const c=localOnly?await config():await refresh(await config());
+      if(!c?.session||!c.key)throw Error('Missing encryption key');
+      const {createSyncTransport}=await import('./amoret-sync-transport.mjs');
+      const transport=createSyncTransport({site:SITE,userId:c.session.user.id,key:c.key,
+        request:(path,options={})=>{if(localOnly)throw Error('Local-only sync operation');return request(path,{...options,token:c.session.access_token,timeout:30000});}});
+      const {createReplyClaims}=await import('./amoret-reply-claims.mjs');
+      const claims=createReplyClaims({site:SITE,device:c.device,
+        request:(path,options={})=>{if(localOnly)throw Error('Local-only sync operation');return request(path,{...options,token:c.session.access_token,timeout:30000});}});
+      return fn({transport,claims,userId:c.session.user.id,site:SITE});
+    });
+  }
+  window.AmoretBackup={open,start,withSyncTransport,firstRestore,maybeAutoSync};
 })();
