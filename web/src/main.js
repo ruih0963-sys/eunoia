@@ -104,8 +104,8 @@ window.AmoretBackup.start(() => window.__amoretBuildBackupBlob())
 
 // Explicit development pilot; no auto-enrollment, timers or production activation.
 window.AmoretTextSyncPilot = Object.freeze({
-  async run(action,contactId) {
-    if (!['enroll','syncOnce'].includes(action)) throw Error('Invalid pilot action')
+  async run(action,contactId,expected=null) {
+    if (!['enroll','ensureEnrollment','syncOnce'].includes(action)) throw Error('Invalid pilot action')
     await dbReady
     if (!canAutoBackup()) throw Error('Database not ready')
     const [{default:db,flushNow},{createAshveilTextAdapter},{createTextSyncCycle},{createSyncJournal},{useChatStore}] = await Promise.all([
@@ -113,12 +113,13 @@ window.AmoretTextSyncPilot = Object.freeze({
       import('./utils/amoret-text-sync.mjs'), import('./utils/amoret-sync-journal.mjs'), import('./stores/chat.js')
     ])
     return window.AmoretBackup.withSyncTransport(async ({transport,userId,site}) => {
-      if(site!=='ashveil')throw Error('Wrong site')
+      if(site!=='ashveil'||(expected&&expected.userId!==userId))throw Error('Wrong site or account')
       const id=Number(contactId)
       if(!canAutoBackup())throw Error('Database not ready')
       const c=db.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(id)
       if(!c||c.kind!=='person')throw Error('Select an existing single-person contact')
       const conversation=JSON.stringify([c.id,c.created_at,c.kind])
+      if(expected&&expected.conversation!==conversation)throw Error('Contact changed')
       const adapter=createAshveilTextAdapter({db,contactId:id,isReady:canAutoBackup,flush:flushNow,
         onApplied:async(cid)=>{
           const store=useChatStore()
@@ -127,7 +128,29 @@ window.AmoretTextSyncPilot = Object.freeze({
       })
       const journal=createSyncJournal({userId,site,conversation})
       const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal})
+      if(action==='ensureEnrollment')return (await journal.read())?{existing:true}:cycle.enroll()
       return action==='enroll'?cycle.enroll():cycle.tick()
     })
   }
 })
+
+import {createPilotController} from './utils/amoret-sync-controller.mjs'
+import syncDb from './local/db.js'
+function amoretContactScope(id) {
+  if(!canAutoBackup())return null
+  const c=syncDb.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(Number(id))
+  if(!c||c.kind!=='person'||!Number.isSafeInteger(c.created_at)||c.created_at<=0)return null
+  return JSON.stringify([c.id,c.created_at,c.kind])
+}
+window.AmoretTextSyncAuto=createPilotController({
+  site:'ashveil',access:fn=>window.AmoretBackup.withSyncTransport(fn),
+  prepare:async id=>{
+    await dbReady
+    const conversation=amoretContactScope(id)
+    if(!conversation)throw Error('Select an existing restored contact')
+    return window.AmoretBackup.withSyncTransport(({userId})=>({userId,conversation,contactId:Number(id)}))
+  },
+  isCurrent:c=>amoretContactScope(c.contactId)===c.conversation,
+  run:(action,c)=>window.AmoretTextSyncPilot.run(action,c.contactId,c)
+})
+dbReady.then(()=>window.AmoretTextSyncAuto.resume()).catch(e=>console.warn('[amoret auto sync]',e))
