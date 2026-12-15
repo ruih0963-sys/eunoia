@@ -6,6 +6,7 @@ import {createReplyRecovery} from './amoret-reply-recovery.mjs';
 export function createPilotController({site,prepare,run,access,isCurrent,resolveReply,
   storage=localStorage,online=()=>navigator.onLine!==false,events=window,documentRef=document}){
   const storageKey='amoret-text-sync-auto-v1:'+site;
+  const disabledKey=storageKey+':disabled';
   let starting=false;
   function config(){
     const raw=storage.getItem(storageKey);
@@ -46,6 +47,7 @@ export function createPilotController({site,prepare,run,access,isCurrent,resolve
         throw Error('Disable previous pilot before changing account or conversation');
       await run('ensureEnrollment',c);
       storage.setItem(storageKey,JSON.stringify({...c,site,paused:false}));
+      storage.removeItem(disabledKey);
       scheduler.start(c);
     }finally{starting=false;}
   }
@@ -58,7 +60,12 @@ export function createPilotController({site,prepare,run,access,isCurrent,resolve
     const c=config();if(c&&!c.paused)scheduler.start(c);
   }
   function disable(){
-    scheduler.stop();storage.removeItem(storageKey);
+    scheduler.stop();storage.setItem(disabledKey,'1');storage.removeItem(storageKey);
+  }
+  async function autoStart(selection){
+    if(starting||scheduler.status().enabled||storage.getItem(disabledKey))return false;
+    const old=config();if(old){if(!old.paused)resume();return false;}
+    await start(selection);return true;
   }
   async function guarded(kind,parts,interval,fn,valid=()=>true){
     if(!managed()){if(valid())return fn();return false;}
@@ -86,7 +93,7 @@ export function createPilotController({site,prepare,run,access,isCurrent,resolve
   const onWake=()=>scheduler.wake();
   events.addEventListener('online',onWake);
   documentRef.addEventListener('visibilitychange',()=>{if(!documentRef.hidden)onWake();});
-  return Object.freeze({start,pause,resume,disable,managed,configuration:config,status:()=>({...scheduler.status(),replies:recovery.status(config())}),queueReply,
+  return Object.freeze({start,autoStart,autoEligible:()=>!starting&&!config()&&!storage.getItem(disabledKey),pause,resume,disable,managed,configuration:config,status:()=>({...scheduler.status(),replies:recovery.status(config())}),queueReply,
     syncNow:onWake,background:(scope,interval,fn,valid)=>guarded('background',scope,interval,fn,valid),
     reply:(parts,fn,valid)=>guarded('reply',parts,0,fn,valid)});
 }
