@@ -139,6 +139,23 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
     })();
     if(!await flush())throw Error('Local card flush failed');
   }
+  const editableCard="scope='contact' AND owner_contact_id=? AND category='main' AND group_id IS NULL AND coalesce(asset_path,'')='' AND coalesce(blocked,0)=0";
+  async function validateCardChange(text,replacement){
+    check();
+    const rows=db.prepare("SELECT id FROM cards WHERE "+editableCard+" AND content=?").all(contactId,text);
+    if(rows.length!==1)throw Error('Ambiguous or unsupported card');
+    if(replacement!==null&&db.prepare("SELECT id FROM cards WHERE scope='contact' AND owner_contact_id=? AND category='main' AND content=?").get(contactId,replacement))throw Error('Replacement card exists');
+  }
+  async function applyCardChange(text,replacement){
+    check();
+    const rows=db.prepare("SELECT id FROM cards WHERE "+editableCard+" AND content=?").all(contactId,text);
+    if(rows.length){
+      await validateCardChange(text,replacement);
+      if(replacement===null)db.prepare("DELETE FROM cards WHERE id=? AND "+editableCard+" AND content=?").run(rows[0].id,contactId,text);
+      else db.prepare("UPDATE cards SET content=? WHERE id=? AND "+editableCard+" AND content=?").run(replacement,rows[0].id,contactId,text);
+    }
+    if(!await flush())throw Error('Local card flush failed');
+  }
   async function snapshotProfile(){
     check();const c=db.prepare('SELECT name,pronoun FROM contacts WHERE id=?').get(contactId);
     const st=db.prepare('SELECT * FROM contact_settings WHERE contact_id=?').get(contactId);
@@ -153,5 +170,5 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
     }
     if(!await flush())throw Error('Local profile flush failed');
   }
-  return Object.freeze({snapshot,apply,applyMutation,snapshotCards,applyCard,snapshotProfile,applyProfile});
+  return Object.freeze({snapshot,apply,applyMutation,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
 }
