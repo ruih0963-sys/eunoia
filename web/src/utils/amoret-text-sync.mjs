@@ -184,7 +184,7 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
     return exclusive(async()=>{
       const state=await journal.read();
       if(!state||state.version!==1)throw Error('Enroll before mutating');
-      const row=(await snapshot()).find(r=>r.event.sourceId===String(sourceId));
+      const row=(await snapshot()).find(r=>(r.localSourceId??r.event.sourceId)===String(sourceId));
       if(!row)return {unsupported:true};
       const target=row.originId||state.identities?.[row.localKey]||row.event.messageId;
       if(state.tombstones?.[target])throw Error('Message already removed');
