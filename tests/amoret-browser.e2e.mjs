@@ -330,7 +330,9 @@ try{
    }else{
      const {db,api}=window.__eunoia;
      const id=ctl.configuration().contactId;
-     db.prepare('UPDATE contact_settings SET blocked=0,reply_min=1,reply_max=1,reply_delay_min=1,reply_delay_max=1,read_no_reply=0,reply_merge_enabled=0 WHERE contact_id=?').run(id);
+     db.prepare('UPDATE contact_settings SET blocked=0,reply_min=1,reply_max=1,reply_delay_min=1,reply_delay_max=1,read_no_reply=0,reply_merge_enabled=0,gen_ratio=0,cat_weights=? WHERE contact_id=?').run(JSON.stringify({main:100}),id);
+     // Isolate the fixture's one valid reply card from other historical/general cards.
+     db.prepare("UPDATE cards SET blocked=1 WHERE scope='contact' AND owner_contact_id=?").run(id);
      db.prepare("INSERT INTO cards(category,scope,owner_contact_id,content,weight,created_at) VALUES('main','contact',?,'offline reply fixture',1,?)").run(id,Math.floor(Date.now()/1000));
      await api.sendMessage(id,'offline user send fixture');
    }
@@ -339,7 +341,14 @@ try{
    if(s==='acheron')return messages.some(m=>m.text==='offline user send fixture'&&m.status==='read')&&messages.some(m=>m.sender!=='user'&&m.text==='offline reply fixture');
    const {db}=window.__eunoia;
    return !!db.prepare("SELECT id FROM chat_messages WHERE text='offline user send fixture' AND read_receipt='read'").get()&&!!db.prepare("SELECT id FROM chat_messages WHERE sender='contact' AND text='offline reply fixture'").get();
- },site,{timeout:30000});
+ },site,{timeout:30000}).catch(async e=>{
+   console.error('Offline reply fixture diagnostic:',await b.evaluate(s=>{
+     if(s==='acheron')return messages.slice(-8).map(m=>({sender:m.sender,text:m.text,status:m.status}));
+     const {db}=window.__eunoia;
+     const id=window.AmoretTextSyncAuto.configuration().contactId;
+     return {recent:db.prepare('SELECT id,sender,text,read_receipt FROM chat_messages WHERE contact_id=? ORDER BY id DESC LIMIT 8').all(id),queue:JSON.parse(localStorage.getItem('eunoia.replyQueue')||'[]').length};
+   },site));throw e;
+ });
  assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.status().enabled),true);
  cloudUnavailable=false;
  await b.evaluate(()=>window.AmoretTextSyncAuto.pause());
