@@ -167,6 +167,7 @@ try{
    const backup=JSON.parse(json.replace(/^\uFEFF/,''));
    const rc=backup.tables.contacts.find(c=>c.kind==='person'&&c.name==='Test');
    if(!rc)throw Error('Missing backup contact');
+   const sourceMessage=backup.tables.chat_messages.find(x=>x.contact_id===rc.id&&x.text==='fixture history').id;
    db.prepare("INSERT INTO contacts(id,kind,name,created_at) VALUES(990,'person','Unrelated test contact',900)").run();
    db.prepare("INSERT INTO chat_messages(id,contact_id,sender,content_type,text,created_at) VALUES(990,990,'me','text','preserve this unrelated chat',900)").run();
    // Original importer assigns a new ID to the Test contact and its history.
@@ -174,7 +175,7 @@ try{
    await api.importBackup(backup,'merge');
    const c=db.prepare("SELECT * FROM contacts WHERE name='Test' AND kind='person'").get();
    const m=db.prepare("SELECT id FROM chat_messages WHERE contact_id=? AND text='fixture history'").get(c.id);
-   return {contactId:c.id,messageId:m.id,sourceContact:rc.id,sourceMessage:backup.tables?.chat_messages?.find(x=>x.contact_id===rc.id)?.id||1};
+   return {contactId:c.id,messageId:m.id,sourceContact:rc.id,sourceMessage};
  },payload);
  assert.notEqual(legacyInfo.contactId,legacyInfo.sourceContact);
  assert.notEqual(legacyInfo.messageId,legacyInfo.sourceMessage);
@@ -227,6 +228,9 @@ try{
  assert.ok((await texts(b)).includes('legacy history edited'));
  assert.ok((await texts(legacy)).includes('preserve this unrelated chat'));
  assert.equal(await legacy.evaluate(id=>window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='legacy history edited'").get().id===id,legacyInfo.messageId),true);
+ const legacyBackup=await legacy.evaluate(async uid=>JSON.parse(await (await window.__amoretBuildBackupBlob(uid)).text()),uid);
+ assert.equal(legacyBackup.scope.amoretLegacyIdentity.conversation,legacyConfig.conversation);
+ assert.equal(await legacy.evaluate(p=>window.AmoretFreshRestore.matchScope(p),legacyBackup),null,'a remapped backup must not create a different canonical stream');
  const first=await a.evaluate(()=>window.AmoretBackup.withSyncTransport(({claims})=>claims.background(['e2e'],60000)));
  const second=await b.evaluate(()=>window.AmoretBackup.withSyncTransport(({claims})=>claims.background(['e2e'],60000)));
  assert.equal(first,true);assert.equal(second,false);
