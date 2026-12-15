@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {createCipheriv,randomBytes} from 'node:crypto';
+import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
@@ -213,7 +213,20 @@ try{
  assert.deepEqual((await texts(b)).sort(),(await texts(a)).sort());
  await legacySync();
  assert.deepEqual((await texts(legacy)).sort(),['fixture history','phone message','desktop message','preserve this unrelated chat'].sort());
- assert.equal(rows.length,2);
+ // Decrypt only synthetic fixture events using the known test key.
+ // Historical backfill adds old append events, but must not duplicate either
+ // newly sent message or introduce any unknown payload.
+ const appendTexts=rows.map(r=>{
+   const packed=Buffer.from(r.envelope,'base64');
+   const d=createDecipheriv('aes-256-gcm',Buffer.alloc(32,17),packed.subarray(1,13));
+   d.setAAD(Buffer.from(JSON.stringify(['Amoret sync event',1,uid,site,r.event_id])));
+   d.setAuthTag(packed.subarray(-16));
+   return JSON.parse(Buffer.concat([d.update(packed.subarray(13,-16)),d.final()]).toString('utf8'));
+ }).filter(p=>p.kind==='message.text.append').map(p=>p.text);
+ assert.ok(appendTexts.includes('fixture history'),'pre-enrollment history should now reach cloud');
+ assert.equal(appendTexts.filter(t=>t==='phone message').length,1);
+ assert.equal(appendTexts.filter(t=>t==='desktop message').length,1);
+ assert.ok(appendTexts.every(t=>['fixture history','phone message','desktop message'].includes(t)));
  assert.ok(rows.every(r=>!r.envelope.includes('phone message')&&!r.envelope.includes('desktop message')));
  await action(a,'mutate',{id:idA,op:'favorite',value:true});await sync(a);await sync(b);
  await action(a,'mutate',{id:idA,op:'edit',value:'edited message'});await sync(a);await sync(b);
@@ -273,6 +286,30 @@ try{
  },site);
  assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.configuration().paused),true);
  assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.status().enabled),false);
+ // Exercise actual send path, not an injected database row.
+ await b.evaluate(async s=>{
+   const ctl=window.AmoretTextSyncAuto;
+   if(s==='acheron'){
+     settings.replyEnabled=false;await ctl.start();
+     sendMessage('real send path regression');
+   }else{
+     const {db,api}=window.__eunoia;
+     const id=ctl.configuration().contactId;
+     db.prepare('UPDATE contact_settings SET blocked=1 WHERE contact_id=?').run(id);
+     await ctl.start(id);
+     await api.sendMessage(id,'real send path regression');
+   }
+ },site);
+ await b.waitForFunction(s=>s==='acheron'?messages.some(m=>m.text==='real send path regression'):!!window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='real send path regression'").get(),site,{timeout:30000});
+ let received=false;
+ for(let i=0;i<40;i++){
+   await sync(a);
+   if((await texts(a)).includes('real send path regression')){received=true;break;}
+   await new Promise(r=>setTimeout(r,500));
+ }
+ assert.equal(received,true,'actual user send must reach other device');
+ assert.equal((await texts(a)).filter(t=>t==='real send path regression').length,1);
+ await b.evaluate(()=>window.AmoretTextSyncAuto.pause());
  assert.equal(errors.filter(x=>/amoret|sync|sqlite|localforage/i.test(x)).length,0,'sync-related unhandled browser errors');
  console.log('PASS',site,engine+': two independent browser stores, actual site bridges, encrypted HTTP, offline retry, mutation, reload, reply claim and settings panel');
 }finally{
