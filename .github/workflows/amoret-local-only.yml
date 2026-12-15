@@ -1,0 +1,17 @@
+name: Amoret local-only checks
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test web/src/utils/amoret-local-only.test.mjs
+      - run: node --check web/src/utils/amoret-backup.js && node --check web/src/main.js

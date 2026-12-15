@@ -181,7 +181,7 @@ window.AmoretTextSyncPilot = Object.freeze({
   }
 })
 
-import {createPilotController} from './utils/amoret-sync-controller.mjs'
+import {createPilotController} from './utils/amoret-local-only.mjs'
 import syncDb from './local/db.js'
 let amoretVerifiedLegacy=null,amoretVerifiedCheckpoint=null;
 function amoretContactScope(id) {
