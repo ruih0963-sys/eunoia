@@ -1,10 +1,13 @@
-name: Test Amoret sync transport
+name: Test Amoret two-device sync
 on:
   push:
     branches: [amoret-sync]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: amoret-sync-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   transport:
     runs-on: ubuntu-latest
@@ -14,4 +17,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: node --test web/src/utils/amoret-sync-transport.test.mjs
+      - run: node --test web/src/utils/amoret-sync-transport.test.mjs web/src/utils/amoret-text-sync.test.mjs
