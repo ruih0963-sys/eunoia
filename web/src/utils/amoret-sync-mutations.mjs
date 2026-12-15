@@ -42,3 +42,15 @@ export async function verifyCardEvent(site,event){
  if(event.version!==1||event.kind!==p.kind||event.cardId!==p.cardId)throw Error('Invalid card identity');
  return p;
 }
+
+export async function makeCardChange({site,conversation,text,replacement=null}){
+ const old=await makeCardEvent({site,conversation,text});
+ const next=replacement===null?null:await makeCardEvent({site,conversation,text:replacement});
+ if(next?.cardId===old.cardId)throw Error('Unchanged card');
+ return {version:1,kind:'library.card.change',conversation,text,cardId:old.cardId,replacement,nextId:next?.cardId??null};
+}
+export async function verifyCardChange(site,event){
+ const p=await makeCardChange({site,...event});
+ if(event.version!==1||event.kind!==p.kind||event.cardId!==p.cardId||event.nextId!==p.nextId)throw Error('Invalid card change');
+ return p;
+}
