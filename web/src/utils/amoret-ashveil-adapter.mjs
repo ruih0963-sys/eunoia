@@ -159,12 +159,16 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
   async function snapshotProfile(){
     check();const c=db.prepare('SELECT name,pronoun FROM contacts WHERE id=?').get(contactId);
     const st=db.prepare('SELECT * FROM contact_settings WHERE contact_id=?').get(contactId);
-    return pickFields(SITE,{...c,...st});
+    const d=db.prepare('SELECT memo,sign FROM contact_desktop WHERE contact_id=?').get(contactId);
+    return pickFields(SITE,{...c,...st,...(d?{desktopMemo:d.memo,desktopSign:d.sign}:{})});
   }
   async function applyProfile(field,value){
     check();if(!validField(SITE,field,value))throw Error('Unsupported profile field');
     if(field==='name'||field==='pronoun')db.prepare('UPDATE contacts SET '+field+'=? WHERE id=?').run(value,contactId);
-    else{
+    else if(field==='desktopMemo'||field==='desktopSign'){
+      db.prepare('INSERT OR IGNORE INTO contact_desktop(contact_id) VALUES(?)').run(contactId);
+      db.prepare('UPDATE contact_desktop SET '+(field==='desktopMemo'?'memo':'sign')+'=? WHERE contact_id=?').run(value,contactId);
+    }else{
       db.prepare('INSERT OR IGNORE INTO contact_settings(contact_id) VALUES(?)').run(contactId);
       db.prepare('UPDATE contact_settings SET '+field+'=? WHERE contact_id=?').run(value,contactId);
     }
