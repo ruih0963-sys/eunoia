@@ -309,6 +309,33 @@ try{
  }
  assert.equal(received,true,'actual user send must reach other device');
  assert.equal((await texts(a)).filter(t=>t==='real send path regression').length,1);
+ // Verify a real ordinary local send is read AND answered even if
+ // the cloud is unavailable, while sync stays enabled.
+ await b.waitForFunction(()=>!window.AmoretTextSyncAuto.status().busy,{},{timeout:30000});
+ cloudUnavailable=true;
+ await b.evaluate(async s=>{
+   Math.random=()=>0.99;
+   const ctl=window.AmoretTextSyncAuto;
+   if(s==='acheron'){
+     settings.replyDelayMin=20;settings.replyDelayMax=20;settings.allowReadNoReply=false;
+     customReplies.splice(0,customReplies.length,'offline reply fixture');
+     window.customReplyGroups=[];localStorage.removeItem('disabledReplyItems');
+     sendMessage('offline user send fixture');
+   }else{
+     const {db,api}=window.__eunoia;
+     const id=ctl.configuration().contactId;
+     db.prepare('UPDATE contact_settings SET blocked=0,reply_min=1,reply_max=1,reply_delay_min=1,reply_delay_max=1,read_no_reply=0,reply_merge_enabled=0 WHERE contact_id=?').run(id);
+     db.prepare("INSERT INTO cards(category,scope,owner_contact_id,content,weight,created_at) VALUES('main','contact',?,'offline reply fixture',1,?)").run(id,Math.floor(Date.now()/1000));
+     await api.sendMessage(id,'offline user send fixture');
+   }
+ },site);
+ await b.waitForFunction(s=>{
+   if(s==='acheron')return messages.some(m=>m.text==='offline user send fixture'&&m.status==='read')&&messages.some(m=>m.sender!=='user'&&m.text==='offline reply fixture');
+   const {db}=window.__eunoia;
+   return !!db.prepare("SELECT id FROM chat_messages WHERE text='offline user send fixture' AND read_receipt='read'").get()&&!!db.prepare("SELECT id FROM chat_messages WHERE sender='contact' AND text='offline reply fixture'").get();
+ },site,{timeout:30000});
+ assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.status().enabled),true);
+ cloudUnavailable=false;
  await b.evaluate(()=>window.AmoretTextSyncAuto.pause());
  assert.equal(errors.filter(x=>/amoret|sync|sqlite|localforage/i.test(x)).length,0,'sync-related unhandled browser errors');
  console.log('PASS',site,engine+': two independent browser stores, actual site bridges, encrypted HTTP, offline retry, mutation, reload, reply claim and settings panel');
