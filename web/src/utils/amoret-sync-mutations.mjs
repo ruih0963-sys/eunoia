@@ -17,13 +17,28 @@ export async function verifyMutation(site,p){
 // Capture metadata from already identified messages. Queue is scoped to the current
 // user and conversation; payload is encrypted before being put into durable storage.
 export function createMutationQueue({journal,transport,site,conversation}){
- async function enqueue(event){
+ async function enqueue(event,row=null){
    const p=await verifyMutation(site,event);
    if(p.conversation!==conversation)throw Error('Wrong mutation conversation');
    const state=await journal.read();
    if(!state||state.version!==1)throw Error('Enroll before mutating');
-   const prepared=await transport.prepare(p);
-   await journal.write({...state,outbox:[...state.outbox,prepared]});
+   const outbox=[...state.outbox],seen={...state.seen},identities={...state.identities};
+   if(row){
+     if(!seen[row.localKey]&&!row.remote&&p.op!=='delete')outbox.push(await transport.prepare(await verifyTextEvent(site,row.event)));
+     seen[row.localKey]=true;identities[row.localKey]=p.target;
+   }
+   outbox.push(await transport.prepare(p));
+   await journal.write({...state,seen,identities,outbox});
  }
  return {enqueue};
+}
+
+export async function makeCardEvent({site,conversation,text}){
+ if(typeof conversation!=='string'||!conversation||conversation.length>300||typeof text!=='string'||!text.trim()||text.length>20000||/[<>]/.test(text))throw Error('Invalid library card');
+ return {version:1,kind:'library.card.add',conversation,text,cardId:await messageIdentity([site,conversation,'library.card.add',text])};
+}
+export async function verifyCardEvent(site,event){
+ const p=await makeCardEvent({site,...event});
+ if(event.version!==1||event.kind!==p.kind||event.cardId!==p.cardId)throw Error('Invalid card identity');
+ return p;
 }
