@@ -309,18 +309,18 @@
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)runBackup();});
   }
   // Explicit pilot only: reuse the authenticated backup account/key without exporting secrets.
-  async function withSyncTransport(fn) {
+  async function withSyncTransport(fn,{localOnly=false}={}) {
     if(typeof fn!=='function')throw Error('Invalid sync callback');
     if(!navigator.locks || !navigator.locks.request)throw Error('Cross-tab locking is required for sync');
     return lock(async()=>{
-      const c=await refresh(await config());
-      if(!c.key)throw Error('Missing encryption key');
+      const c=localOnly?await config():await refresh(await config());
+      if(!c?.session||!c.key)throw Error('Missing encryption key');
       const {createSyncTransport}=await import('./amoret-sync-transport.mjs');
       const transport=createSyncTransport({site:SITE,userId:c.session.user.id,key:c.key,
-        request:(path,options={})=>request(path,{...options,token:c.session.access_token,timeout:30000})});
+        request:(path,options={})=>{if(localOnly)throw Error('Local-only sync operation');return request(path,{...options,token:c.session.access_token,timeout:30000});}});
       const {createReplyClaims}=await import('./amoret-reply-claims.mjs');
       const claims=createReplyClaims({site:SITE,device:c.device,
-        request:(path,options={})=>request(path,{...options,token:c.session.access_token,timeout:30000})});
+        request:(path,options={})=>{if(localOnly)throw Error('Local-only sync operation');return request(path,{...options,token:c.session.access_token,timeout:30000});}});
       return fn({transport,claims,userId:c.session.user.id,site:SITE});
     });
   }
