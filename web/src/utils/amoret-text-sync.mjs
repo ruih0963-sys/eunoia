@@ -1,4 +1,5 @@
 // Append-only text sync pilot. Explicit enrollment; no timers or production activation.
+import {verifyMutation, makeCardEvent, verifyCardEvent} from './amoret-sync-mutations.mjs';
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 // Only bounded self-contained raster data URLs; no SVG, remote URLs or blob references.
@@ -17,21 +18,25 @@ export async function messageIdentity(parts) {
   const bytes = await crypto.subtle.digest('SHA-256', enc.encode(JSON.stringify(parts)));
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,'0')).join('');
 }
+function validQuote(q){
+  return q===undefined||(q&&typeof q==='object'&&!Array.isArray(q)&&Object.keys(q).every(k=>['text','sender','target'].includes(k))&&typeof q.text==='string'&&q.text.length<=4000&&!/[<>]/.test(q.text)&&typeof q.sender==='string'&&q.sender.length<=300&&!/[<>]/.test(q.sender)&&(q.target===undefined||HEX.test(q.target)));
+}
 export function assertTextEvent(p) {
   if (!p || p.version !== 1 || p.kind !== 'message.text.append' ||
       typeof p.messageId !== 'string' || !HEX.test(p.messageId) ||
       typeof p.conversation !== 'string' || !p.conversation || p.conversation.length > 300 ||
       typeof p.sender !== 'string' || !p.sender || p.sender.length > 300 ||
-      typeof p.text !== 'string' || (!p.text.trim()&&!p.extra?.asset) || p.text.length > 200000 || !validExtra(p.extra) || (p.extra&&p.text.length>20000) ||
+      typeof p.text !== 'string' || (!p.text.trim()&&!p.extra?.asset) || p.text.length > 200000 || !validExtra(p.extra) || !validQuote(p.quote) || (p.extra&&p.text.length>20000) ||
       !Number.isSafeInteger(p.time) || p.time < 0 || p.time > 8640000000000000 ||
       typeof p.sourceId !== 'string' || !p.sourceId || p.sourceId.length > 100)
     throw Error('Invalid text sync event');
   return p;
 }
-export async function makeTextEvent({site,conversation,sender,text,time,sourceId,extra}) {
+export async function makeTextEvent({site,conversation,sender,text,time,sourceId,extra,quote}) {
   const p={version:1,kind:'message.text.append',conversation,sender,text,time,sourceId};
   const parts=[site,conversation,sourceId,time,sender,text];
   if(extra!==undefined){p.extra=extra;parts.push([extra.type,extra.asset??null,extra.duration??null]);}
+  if(quote!==undefined){p.quote=quote;parts.push(['quote',quote.text,quote.sender,quote.target??null]);}
   p.messageId=await messageIdentity(parts);
   return assertTextEvent(p);
 }
@@ -66,7 +71,10 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       if(await journal.read()) throw Error('Already enrolled');
       const rows=await snapshot();
       const seen=Object.fromEntries(rows.map(r=>[r.localKey,true]));
-      await journal.write({version:1,seen,cursor:0,outbox:[]});
+      const identities=Object.fromEntries(rows.map(r=>[r.localKey,r.originId||r.event.messageId]));
+      const cards=adapter.snapshotCards?await adapter.snapshotCards():[];
+      const seenCards=Object.fromEntries(await Promise.all(cards.map(async text=>[(await makeCardEvent({site,conversation,text})).cardId,true])));
+      await journal.write({version:1,seen,identities,seenCards,tombstones:{},cursor:0,outbox:[]});
       return {baseline:rows.length};
     });
   }
@@ -75,13 +83,18 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       let state=await journal.read();
       if(!state || state.version!==1) throw Error('Enroll before syncing');
       const rows=await snapshot();
-      const seen={...state.seen}, outbox=[...state.outbox];
+      const seen={...state.seen}, identities={...state.identities},seenCards={...state.seenCards},outbox=[...state.outbox];
       for(const row of rows) {
         if(Object.hasOwn(seen,row.localKey)) continue;
+        identities[row.localKey]=row.originId||row.event.messageId;
         if(!row.remote) outbox.push(await transport.prepare(await verifyTextEvent(site,row.event)));
         seen[row.localKey]=true;
       }
-      state={...state,seen,outbox};
+      if(adapter.snapshotCards){for(const text of await adapter.snapshotCards()){
+        const card=await makeCardEvent({site,conversation,text});
+        if(!Object.hasOwn(seenCards,card.cardId)){outbox.push(await transport.prepare(card));seenCards[card.cardId]=true;}
+      }}
+      state={...state,seen,identities,seenCards,outbox};
       await journal.write(state); // durable before network
       let sent=0,received=0;
       while(state.outbox.length) {
@@ -95,22 +108,46 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       for(let page=0;page<5;page++) {
         const result=await transport.pull(state.cursor);
         for(const entry of result.events) {
-          const event=await verifyTextEvent(site,entry.payload);
+          const raw=entry.payload;
+          const event=raw.kind==='message.mutate'?await verifyMutation(site,raw):raw.kind==='library.card.add'?await verifyCardEvent(site,raw):await verifyTextEvent(site,raw);
           if(event.conversation!==conversation){
             state={...state,cursor:entry.seq};
             await journal.write(state);
             continue;
           }
+          if(event.kind==='library.card.add'){
+            if(!adapter.applyCard)throw Error('Card adapter not ready');
+            await adapter.applyCard(event.text);
+            state={...state,cursor:entry.seq,seenCards:{...state.seenCards,[event.cardId]:true}};
+            await journal.write(state);continue;
+          }
+          if(event.kind==='message.mutate'){
+            const terminal=state.tombstones?.[event.target];
+            if(terminal==='delete'||(terminal==='recall'&&event.op==='edit')){
+              state={...state,cursor:entry.seq};await journal.write(state);continue;
+            }
+            if(!adapter.applyMutation)throw Error('Mutation adapter not ready');
+            const changed=await adapter.applyMutation(event);
+            const tombstones={...state.tombstones};
+            if(event.op==='delete'||event.op==='recall')tombstones[event.target]=event.op;
+            state={...state,cursor:entry.seq,tombstones,
+              ...(changed?.localKey?{seen:{...state.seen,[changed.localKey]:true},identities:{...state.identities,[changed.localKey]:event.target}}:{}),
+              conflicts:(state.conflicts||0)+(changed?.missing&&event.op!=='delete'?1:0)};
+            await journal.write(state);continue;
+          }
+          if(state.tombstones?.[event.messageId]){
+            state={...state,cursor:entry.seq};await journal.write(state);continue;
+          }
           const applied=await adapter.apply(event);
           if(!applied || typeof applied.localKey!=='string')
             throw Error('Remote message not durably applied');
-          state={...state,cursor:entry.seq,seen:{...state.seen,[applied.localKey]:true}};
+          state={...state,cursor:entry.seq,seen:{...state.seen,[applied.localKey]:true},identities:{...state.identities,[applied.localKey]:event.messageId}};
           await journal.write(state); // advance only after durable apply
           if(applied.inserted)received++;
         }
         if(!result.hasMore)break;
       }
-      return {sent,received,cursor:state.cursor};
+      return {sent,received,cursor:state.cursor,conflicts:state.conflicts||0};
     });
   }
   return Object.freeze({enroll,tick});
