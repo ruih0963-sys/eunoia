@@ -402,6 +402,30 @@ function drawMergedForMember(dbRef, groupId, memberId, n) {
 
 function scheduleReply(dbRef, contactId, collectSourceId = null) {
   const d = dbRef || db;
+  const controller = typeof window !== 'undefined' ? window.AmoretTextSyncAuto : null;
+  if (!controller?.managed() || collectSourceId == null) {
+    return scheduleReplyLocal(d, contactId, collectSourceId);
+  }
+  const source = d.prepare('SELECT id,contact_id,sender,content_type,text,created_at,quote_id FROM chat_messages WHERE id=?').get(collectSourceId);
+  const contact = d.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(contactId);
+  if (!source || !contact || contact.kind !== 'person' || source.sender !== 'me' ||
+      source.content_type !== 'text' || source.quote_id != null) {
+    console.warn('[amoret reply guard] unsupported reply source');
+    return;
+  }
+  const scope=JSON.stringify([contact.id,contact.created_at,contact.kind]);
+  const identity=[scope,String(source.id),source.created_at*1000,source.sender,source.text];
+  const valid=()=>{
+    const c=d.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(contactId);
+    const m=d.prepare('SELECT id,sender,text,created_at,contact_id FROM chat_messages WHERE id=?').get(collectSourceId);
+    return !!c&&JSON.stringify([c.id,c.created_at,c.kind])===scope&&!!m&&m.contact_id===source.contact_id&&m.sender===source.sender&&m.text===source.text&&m.created_at===source.created_at;
+  };
+  controller.reply(identity,()=>scheduleReplyLocal(d,contactId,collectSourceId),valid)
+    .catch(e=>{console.warn('[amoret reply guard]',e); notification.broadcast('typing',{contactId,typing:false});});
+}
+
+function scheduleReplyLocal(dbRef, contactId, collectSourceId = null) {
+  const d = dbRef || db;
   const st = ensureContactSettings(contactId, d);
   if (!st) return;
   // 已拉黑：收不到对方的消息（不再生成回复），但对方仍会"看"我发的消息——
@@ -1580,6 +1604,13 @@ function contactName(cid) {
   }
 }
 function proactiveTick(opts = {}) {
+  const controller=typeof window !== 'undefined' ? window.AmoretTextSyncAuto : null;
+  if(!controller?.managed())return proactiveTickLocal(opts);
+  controller.background(['ashveil','proactive-tick'],60000,()=>proactiveTickLocal(opts),()=>db.ready)
+    .catch(e=>console.warn('[amoret proactive guard]',e));
+}
+
+function proactiveTickLocal(opts = {}) {
   const suppressBackfill = !!opts.suppressBackfill
   try {
     const rows = db.prepare("SELECT id FROM contacts WHERE kind != 'group'").all();
