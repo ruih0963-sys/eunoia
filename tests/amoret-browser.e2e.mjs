@@ -62,7 +62,8 @@ async function openDevice(device,seed=true){
  contexts.push(ctx);
  await ctx.route('**/*',mock);
  const page=await ctx.newPage();
- page.on('pageerror',e=>{errors.push(String(e.message));console.error('page error:',e.message);});
+ page.on('pageerror',e=>{errors.push(String(e.message));console.error('page error: device='+device.slice(0,1),e.stack||e.message);});
+ page.on('requestfailed',r=>{if(r.url().includes('.supabase.co'))console.error('cloud request failure: device='+device.slice(0,1),r.method(),new URL(r.url()).pathname,r.failure()?.errorText);});
  await page.goto(url,{waitUntil:'domcontentloaded',timeout:90000});
  await page.waitForFunction(s=>!!window.AmoretTextSyncAuto&&!!window.AmoretBackup&&(s==='acheron'?typeof amoretLoadedSession!=='undefined'&&!!amoretLoadedSession&&amoretLoadedSession===SESSION_ID:!!window.__eunoia?.db?.ready),site,{timeout:90000});
  if(seed&&site==='acheron'){
@@ -191,6 +192,7 @@ try{
  const c=await openDevice('3'.repeat(32),false);
  const restored=await c.evaluate(()=>window.AmoretBackup.firstRestore());
  assert.equal(restored.state,'restored','pristine device must restore actual exported history');
+ assert.equal((await c.evaluate(()=>window.AmoretBackup.maybeAutoSync())).state,'not-eligible','automatic sync must not run before restore reload');
  await Promise.all([
    c.waitForEvent('load',{timeout:90000}),
    c.evaluate(()=>window.AmoretFreshRestore.afterRestore()).catch(e=>{if(!/context was destroyed|navigation/i.test(String(e)))throw e;})
@@ -247,6 +249,7 @@ try{
  snapshot={name:checkpointName,data:Buffer.concat([Buffer.from([65,77,82,49,0]),checkpointIV,checkpointCipher.update(queuedPayload,'utf8'),checkpointCipher.final(),checkpointCipher.getAuthTag()])};
  const restoredLegacy=await openDevice('6'.repeat(32),false);
  assert.equal((await restoredLegacy.evaluate(()=>window.AmoretBackup.firstRestore())).state,'restored');
+ assert.equal((await restoredLegacy.evaluate(()=>window.AmoretBackup.maybeAutoSync())).state,'not-eligible');
  await Promise.all([restoredLegacy.waitForEvent('load',{timeout:90000}),restoredLegacy.evaluate(()=>window.AmoretFreshRestore.afterRestore()).catch(e=>{if(!/context was destroyed|navigation/i.test(String(e)))throw e;})]);
  await restoredLegacy.waitForFunction(()=>!!window.AmoretTextSyncAuto&&!!window.__eunoia?.db?.ready,{},{timeout:90000});
  await restoredLegacy.evaluate(()=>window.AmoretBackup.maybeAutoSync());
