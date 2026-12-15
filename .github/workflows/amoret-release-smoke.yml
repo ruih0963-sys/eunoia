@@ -33,11 +33,11 @@ jobs:
               print('Acheron: published HTML, versioned core and checkpoint module verified',flush=True)
           def ashveil():
               root='https://ruih0963-sys.github.io/eunoia/'
-              html=fetch(root+'?release=7ab3482a')
+              html=fetch(root+'?release=62cd08fc')
               paths=re.findall(r'<script[^>]+src=["\']([^"\']+\.js)["\']',html)
               assert paths, 'missing JS bundle'
               js='\n'.join(fetch(urllib.parse.urljoin(root,p)) for p in paths)
-              assert 'restore-in-progress' in js and 'checkpointRestore' in js and 'historyRepairV1' in js and 'pristineRestore' in js, 'release markers missing'
+              assert 'restore-in-progress' in js and 'checkpointRestore' in js and 'historyRepairV1' in js and 'pristineRestore' in js and 'amoret_sync_health' in js and 'localReplies' in js, 'release markers missing'
               print('Ashveil: published HTML and new restore-barrier/checkpoint bundle verified',flush=True)
           for check in (acheron,ashveil):
               for attempt in range(20):
