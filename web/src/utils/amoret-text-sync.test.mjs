@@ -67,7 +67,7 @@ function makeDevice(){
  raw.exec(`CREATE TABLE contacts(id INTEGER PRIMARY KEY,kind TEXT,created_at INTEGER);
  INSERT INTO contacts VALUES(1,'person',123);
  CREATE TABLE chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,contact_id INTEGER,sender TEXT,
- content_type TEXT DEFAULT 'text',text TEXT,asset_path TEXT,card_id INTEGER,author_member_id INTEGER,
+ content_type TEXT DEFAULT 'text',text TEXT,asset_path TEXT,duration INTEGER,card_id INTEGER,author_member_id INTEGER,
  quote_id INTEGER,quote_text TEXT DEFAULT '',quote_image TEXT DEFAULT '',recalled INTEGER DEFAULT 0,
  created_at INTEGER,read_receipt TEXT,read INTEGER);
  INSERT INTO chat_messages(contact_id,sender,text,created_at) VALUES(1,'me','旧消息',1);`);
@@ -75,7 +75,7 @@ function makeDevice(){
  transaction:fn=>()=>{raw.exec('BEGIN');try{const v=fn();raw.exec('COMMIT');return v;}catch(e){raw.exec('ROLLBACK');throw e;}}};
  let fail=false;
  const adapter=createAshveilTextAdapter({db,contactId:1,isReady:()=>true,flush:async()=>{if(fail){fail=false;return false;}return true;}});
- return {adapter,send:text=>db.prepare("INSERT INTO chat_messages(contact_id,sender,text,created_at) VALUES(1,'me',?,2)").run(text),
+ return {adapter,db,send:text=>db.prepare("INSERT INTO chat_messages(contact_id,sender,text,created_at) VALUES(1,'me',?,2)").run(text),
  texts:()=>db.prepare('SELECT text FROM chat_messages').all().map(x=>x.text),failNextSave:()=>{fail=true;}};
 }
 test('Ashveil real SQLite: colliding local IDs, retry, dedupe and durable cursor',()=>runTest(site,conversation,makeDevice));
@@ -84,4 +84,17 @@ test('Ashveil: mismatched contact or sender cannot insert',async()=>{
  const p=await makeTextEvent({site,conversation:'other',sender:'me',text:'wrong',time:2000,sourceId:'2'});
  await assert.rejects(d.adapter.apply(p),/different contact/);
  assert.equal(d.texts().length,1);
+});
+
+test('Ashveil: real SQLite card, sticker and bounded audio exchange without card foreign IDs',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice();
+ const cycle=d=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:journal()});
+ const ac=cycle(a),bc=cycle(b);await ac.enroll();await bc.enroll();
+ const asset="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=", audio='data:audio/mpeg;base64,SUQz';
+ const add=a.db.prepare("INSERT INTO chat_messages(contact_id,sender,content_type,text,asset_path,duration,card_id,created_at) VALUES(1,'contact',?,?,?,?,?,3)");
+ add.run('card','文字字卡','',null,900);add.run('sticker','',asset,null,901);add.run('voice','语音',audio,2,902);
+ await ac.tick();await bc.tick();await bc.tick();assert.equal(net.rows.length,3);
+ const got=b.db.prepare("SELECT content_type,text,asset_path,duration,card_id FROM chat_messages WHERE sender='contact' ORDER BY id").all();
+ assert.equal(got.length,3);assert.equal(got[0].content_type,'card');assert.equal(got[0].text,'文字字卡');assert.equal(got[0].card_id,null);
+ assert.equal(got[1].asset_path,asset);assert.equal(got[2].asset_path,audio);assert.equal(got[2].duration,2);
 });
