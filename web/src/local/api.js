@@ -157,14 +157,17 @@ export async function markMessageRead(messageId) {
 }
 
 export async function recallMessage(messageId) {
+  if(await window.AmoretSyncMutate?.(Number(messageId),'recall',null))return chatRepo.getMessageById(Number(messageId))
   return chatRepo.recallMessage(Number(messageId))
 }
 
 export async function deleteMessage(messageId) {
+  if(await window.AmoretSyncMutate?.(Number(messageId),'delete',null))return {id:Number(messageId),deleted:true}
   return chatRepo.deleteMessage(Number(messageId))
 }
 
 export async function favoriteMessage(messageId) {
+  if(await window.AmoretSyncMutate?.(Number(messageId),'favorite',true))return chatRepo.addFavorite(Number(messageId))
   return chatRepo.addFavorite(Number(messageId))
 }
 
