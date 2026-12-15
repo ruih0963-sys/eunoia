@@ -37,7 +37,12 @@ export function createPilotController({site,prepare,run,access,isCurrent,resolve
     },isOnline:online
   });
   async function start(selection){
-    if(starting||scheduler.status().enabled)throw Error('Sync already running');
+    if(starting)throw Error('Sync enrollment already running');
+    if(scheduler.status().enabled){
+      const current=config(),requested=await prepare(selection);
+      if(current&&requested.userId===current.userId&&requested.conversation===current.conversation&&isCurrent(current))return;
+      throw Error('Pause the current sync before changing conversation');
+    }
     starting=true;
     try{
       const c=await prepare(selection);
