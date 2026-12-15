@@ -175,6 +175,16 @@ export async function getFavorites() {
   return chatRepo.getFavorites()
 }
 
+// Only remove the user's own message favorite, not the character's favorites or letters.
+export async function removeMessageFavorite(favoriteId){
+  const f=db.prepare("SELECT * FROM favorites WHERE id=? AND coalesce(fav_by,'me')='me' AND message_id IS NOT NULL AND content_type NOT IN ('letter','question')").get(Number(favoriteId));
+  if(!f)return {removed:false};
+  const m=db.prepare('SELECT id FROM chat_messages WHERE id=? AND contact_id=?').get(f.message_id,f.contact_id);
+  if(m&&await window.AmoretSyncMutate?.(m.id,'favorite',false))return {removed:true};
+  db.prepare("DELETE FROM favorites WHERE id=? AND coalesce(fav_by,'me')='me'").run(f.id);
+  return {removed:true};
+}
+
 // 发送图片消息（assetPath 为 dataURL）
 export async function sendImage(contactId, assetPath, contentType = 'image') {
   if (!assetPath) fail('assetPath required')
@@ -512,10 +522,12 @@ export async function importMochi(json, ownerContactId = null) {
 }
 
 export async function updateCard(id, payload = {}) {
+  if(Object.keys(payload).length===1&&typeof payload.content==='string'&&await window.AmoretSyncCardChange?.(Number(id),payload.content))return db.prepare('SELECT * FROM cards WHERE id=?').get(Number(id))
   return cardsRepo.updateCard(Number(id), payload)
 }
 
 export async function deleteCard(id) {
+  if(await window.AmoretSyncCardChange?.(Number(id),null))return null;
   cardsRepo.deleteCard(Number(id))
   return null
 }
