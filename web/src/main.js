@@ -144,7 +144,7 @@ window.AmoretTextSyncPilot = Object.freeze({
         }
       })
       const journal=createSyncJournal({userId,site,conversation})
-      const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal})
+      const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal,repairHistory:!!expected})
       if(action==='mutate')return cycle.mutate(mutation.id,mutation.op,mutation.value)
       if(action==='mutateCard')return cycle.mutateCard(mutation.text,mutation.replacement)
       if(action==='ensureEnrollment'){
