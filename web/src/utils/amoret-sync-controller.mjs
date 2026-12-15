@@ -4,7 +4,7 @@ import {createReplyRecovery} from './amoret-reply-recovery.mjs';
 // Pilot controls are deliberately opt-in. Pausing keeps background suppression
 // armed; only explicit disable returns this device to unsynchronized behavior.
 export function createPilotController({site,prepare,run,access,isCurrent,resolveReply,
-  storage=localStorage,online=()=>navigator.onLine!==false,events=window,documentRef=document}){
+  localReplies=false,storage=localStorage,online=()=>navigator.onLine!==false,events=window,documentRef=document}){
   const storageKey='amoret-text-sync-auto-v1:'+site;
   const disabledKey=storageKey+':disabled';
   let starting=false;
@@ -32,7 +32,9 @@ export function createPilotController({site,prepare,run,access,isCurrent,resolve
     run:async c=>{
       if(!isCurrent(c))throw Error('Switch back to the enrolled conversation');
       const result=await run('syncOnce',c);
-      await recovery.drain(config());
+      // Keep old recovery metadata for inspection, but do not dispatch stale
+      // tasks now that local originating sends are answered directly.
+      if(!localReplies)await recovery.drain(config());
       return result;
     },isOnline:online
   });
@@ -88,6 +90,7 @@ export function createPilotController({site,prepare,run,access,isCurrent,resolve
     return fn();
   }
   async function queueReply(parts,source,fn,valid=()=>true){
+    if(localReplies){if(valid())return fn();return false;}
     if(!managed()){if(valid())return fn();return false;}
     const c=config();if(!c||!valid())return false;
     if(parts[0]!==c.conversation)return guarded('reply',parts,0,fn,valid);

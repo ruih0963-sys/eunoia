@@ -369,14 +369,45 @@
     panel=document.createElement('div');panel.id='amoret-backup-panel';panel.setAttribute('role','dialog');panel.setAttribute('aria-label',NAME+' · 备份与同步');panel.setAttribute('aria-modal','true');panel.style.cssText='width:min(460px,100%);max-height:85vh;overflow:auto;background:#fff7fa;color:#352330;border-radius:18px;padding:18px;box-sizing:border-box;font:15px/1.5 system-ui,sans-serif;box-shadow:0 10px 40px #0003';
     shade.append(panel);document.body.append(shade);try{await render();}catch(e){panel.append(paragraph(readable(e)),button('关闭',()=>{shade.remove();panel=null;statusEl=null;}));}
   }
+  // Account-only, latest-state diagnostics. No message bodies, names, keys,
+  // raw local IDs or exception strings leave the device.
+  let diagnosticBusy=false,autoDiagnostic='none';
+  async function reportSyncHealth(){
+    if(diagnosticBusy)return;
+    diagnosticBusy=true;
+    try{
+      const c=await config();
+      if(!c?.key||!c.session?.access_token||!c.device)return;
+      const ctl=window.AmoretTextSyncAuto;
+      const cfg=ctl?.configuration();
+      const st=ctl?.status();
+      const hash=async x=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify([c.session.user.id,SITE,x])))),b=>b.toString(16).padStart(2,'0')).join('');
+      const e=String(st?.error||'');
+      const reason=e?(/conversation|scope|contact|会话|联系人/i.test(e)?'scope':/lock/i.test(e)?'locks':/encrypt|decrypt|crypto|identity conflict/i.test(e)?'crypto':/flush|storage|indexeddb|database/i.test(e)?'storage':/401|403|account|key|login|登录/i.test(e)?'auth':/network|fetch|timeout|abort|offline|50[0-9]/i.test(e)?'network':'other'):cfg?'none':autoDiagnostic;
+      const ua=navigator.userAgent||'';
+      const platform=/Android/i.test(ua)?'android':/iPhone|iPad|iPod/i.test(ua)?'ios':/Macintosh|Mac OS X/i.test(ua)?'mac':'other';
+      const count=x=>Number.isSafeInteger(x)&&x>=0?x:null;
+      const body={site:SITE,device_hash:await hash('device:'+c.device),scope_hash:cfg&&cfg.userId===c.session.user.id?await hash('scope:'+cfg.conversation):null,
+        state:!ctl?'not-ready':cfg?.paused?'paused':!cfg?'unenrolled':st?.state||'off',reason,
+        cursor:count(st?.result?.cursor),sent:count(st?.result?.sent),received:count(st?.result?.received),platform,observed_at:new Date().toISOString()};
+      await request('/rest/v1/amoret_sync_health?on_conflict=user_id%2Csite%2Cdevice_hash',{method:'POST',token:c.session.access_token,headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body,timeout:8000});
+    }catch(e){console.debug('[amoret diagnostics] unavailable');}
+    finally{diagnosticBusy=false;}
+  }
   function start(build) {
     adapter=build;if(started)return;started=true;
     // Only opt-in users are scheduled. Never navigate, reload, restore or touch chat state.
-    const tryAuto=()=>maybeAutoSync().catch(e=>console.warn('[amoret automatic enrollment]',e));
+    const tryAuto=()=>maybeAutoSync().then(r=>{
+      if(['baseline-not-matched','no-backup','not-eligible','restore-in-progress','account-changed'].includes(r?.state))autoDiagnostic=r.state;
+      else autoDiagnostic='none';
+      void reportSyncHealth();
+    }).catch(e=>{autoDiagnostic='other';console.warn('[amoret automatic enrollment]',e);void reportSyncHealth();});
     setTimeout(tryAuto,5000);
     // Startup might precede session loading or a network connection.
     // Retry only when no enrolled/paused/disabled scope exists.
     setInterval(tryAuto,60000);
+    setTimeout(reportSyncHealth,10000);
+    setInterval(reportSyncHealth,30000);
     window.addEventListener('online',tryAuto);
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)tryAuto();});
     setTimeout(()=>runBackup(),30000);
