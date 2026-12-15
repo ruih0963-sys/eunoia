@@ -104,8 +104,8 @@ window.AmoretBackup.start(() => window.__amoretBuildBackupBlob())
 
 // Explicit development pilot; no auto-enrollment, timers or production activation.
 window.AmoretTextSyncPilot = Object.freeze({
-  async run(action,contactId,expected=null) {
-    if (!['enroll','ensureEnrollment','syncOnce'].includes(action)) throw Error('Invalid pilot action')
+  async run(action,contactId,expected=null,mutation=null) {
+    if (!['enroll','ensureEnrollment','syncOnce','mutate'].includes(action)) throw Error('Invalid pilot action')
     await dbReady
     if (!canAutoBackup()) throw Error('Database not ready')
     const [{default:db,flushNow},{createAshveilTextAdapter},{createTextSyncCycle},{createSyncJournal},{useChatStore}] = await Promise.all([
@@ -121,16 +121,18 @@ window.AmoretTextSyncPilot = Object.freeze({
       const conversation=JSON.stringify([c.id,c.created_at,c.kind])
       if(expected&&expected.conversation!==conversation)throw Error('Contact changed')
       const adapter=createAshveilTextAdapter({db,contactId:id,isReady:canAutoBackup,flush:flushNow,
-        onApplied:async(cid)=>{
+        onApplied:async(cid,messageId,op)=>{
           const store=useChatStore()
+          if(op==='delete')store.remove(cid,messageId);
           if(store.messagesByContact[cid])await store.syncFromServer(cid)
         }
       })
       const journal=createSyncJournal({userId,site,conversation})
       const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal})
+      if(action==='mutate')return cycle.mutate(mutation.id,mutation.op,mutation.value)
       if(action==='ensureEnrollment')return (await journal.read())?{existing:true}:cycle.enroll()
       return action==='enroll'?cycle.enroll():cycle.tick()
-    })
+    },{localOnly:action==='mutate'})
   }
 })
 
@@ -160,4 +162,14 @@ window.AmoretSyncContacts=async()=>{
   await dbReady;
   if(!canAutoBackup())throw Error('聊天数据库尚未准备好');
   return syncDb.prepare("SELECT id,name FROM contacts WHERE kind='person' AND created_at>0 ORDER BY name,id").all();
+};
+
+window.AmoretSyncMutate=async(id,op,value)=>{
+ const c=window.AmoretTextSyncAuto?.configuration();
+ if(!c||!canAutoBackup())return false;
+ const message=syncDb.prepare('SELECT contact_id FROM chat_messages WHERE id=?').get(Number(id));
+ if(!message||Number(message.contact_id)!==Number(c.contactId))return false;
+ const result=await window.AmoretTextSyncPilot.run('mutate',c.contactId,c,{id,op,value});
+ if(result.queued)window.AmoretTextSyncAuto.syncNow();
+ return !!result.queued;
 };
