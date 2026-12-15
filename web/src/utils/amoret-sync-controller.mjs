@@ -1,8 +1,9 @@
 import {createSyncScheduler} from './amoret-sync-scheduler.mjs';
 import {claimKey} from './amoret-reply-claims.mjs';
+import {createReplyRecovery} from './amoret-reply-recovery.mjs';
 // Pilot controls are deliberately opt-in. Pausing keeps background suppression
 // armed; only explicit disable returns this device to unsynchronized behavior.
-export function createPilotController({site,prepare,run,access,isCurrent,
+export function createPilotController({site,prepare,run,access,isCurrent,resolveReply,
   storage=localStorage,online=()=>navigator.onLine!==false,events=window,documentRef=document}){
   const storageKey='amoret-text-sync-auto-v1:'+site;
   let starting=false;
@@ -15,10 +16,23 @@ export function createPilotController({site,prepare,run,access,isCurrent,
     return c;
   }
   function managed(){try{return !!config();}catch(_){return true;}}
+  const recovery=createReplyRecovery({storage,key:storageKey+':replies',online,
+    resolve:async task=>{
+      const c=config();
+      if(!c||c.paused||c.userId!==task.userId||c.conversation!==task.conversation||!isCurrent(c)||!resolveReply)return null;
+      const action=await resolveReply(task,c);
+      if(!action)return null;
+      return {...action,valid:()=>{const latest=config();return !!latest&&!latest.paused&&latest.userId===task.userId&&latest.conversation===task.conversation&&isCurrent(latest)&&action.valid();}};
+    },claim:task=>access(({claims,userId,site:actual})=>{
+      if(actual!==site||userId!==task.userId)throw Error('Reply recovery account changed');
+      return claims.once(task.claimKey);
+    })});
   const scheduler=createSyncScheduler({
     run:async c=>{
       if(!isCurrent(c))throw Error('Switch back to the enrolled conversation');
-      return run('syncOnce',c);
+      const result=await run('syncOnce',c);
+      await recovery.drain(config());
+      return result;
     },isOnline:online
   });
   async function start(selection){
@@ -61,10 +75,18 @@ export function createPilotController({site,prepare,run,access,isCurrent,
       latest.conversation!==c.conversation||!valid())return false;
     return fn();
   }
+  async function queueReply(parts,source,fn,valid=()=>true){
+    if(!managed()){if(valid())return fn();return false;}
+    const c=config();if(!c||!valid())return false;
+    if(parts[0]!==c.conversation)return guarded('reply',parts,0,fn,valid);
+    recovery.enqueue({claimKey:await claimKey('reply',parts),userId:c.userId,conversation:c.conversation,source});
+    // Serialized by the scheduler's non-overlapping cycle; even after reload the source is resolved from the database.
+    scheduler.wake();return true;
+  }
   const onWake=()=>scheduler.wake();
   events.addEventListener('online',onWake);
   documentRef.addEventListener('visibilitychange',()=>{if(!documentRef.hidden)onWake();});
-  return Object.freeze({start,pause,resume,disable,managed,status:scheduler.status,
+  return Object.freeze({start,pause,resume,disable,managed,configuration:config,status:()=>({...scheduler.status(),replies:recovery.status(config())}),queueReply,
     syncNow:onWake,background:(scope,interval,fn,valid)=>guarded('background',scope,interval,fn,valid),
     reply:(parts,fn,valid)=>guarded('reply',parts,0,fn,valid)});
 }
