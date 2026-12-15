@@ -191,7 +191,7 @@ function amoretContactScope(id) {
   return JSON.stringify([c.id,c.created_at,c.kind])
 }
 window.AmoretTextSyncAuto=createPilotController({
-  site:'ashveil',access:fn=>window.AmoretBackup.withSyncTransport(fn),
+  site:'ashveil',localReplies:true,access:fn=>window.AmoretBackup.withSyncTransport(fn),
   prepare:async selection=>{
     const id=typeof selection==='object'?selection.contactId:selection;
     await dbReady
