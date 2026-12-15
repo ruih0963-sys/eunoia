@@ -353,7 +353,7 @@
   async function open() {
     if(panel)return;
     const shade=document.createElement('div');shade.style.cssText='position:fixed;inset:0;z-index:2147483646;background:#0006;display:flex;align-items:center;justify-content:center;padding:14px;box-sizing:border-box';
-    panel=document.createElement('div');panel.style.cssText='width:min(460px,100%);max-height:85vh;overflow:auto;background:#fff7fa;color:#352330;border-radius:18px;padding:18px;box-sizing:border-box;font:15px/1.5 system-ui,sans-serif;box-shadow:0 10px 40px #0003';
+    panel=document.createElement('div');panel.id='amoret-backup-panel';panel.setAttribute('role','dialog');panel.setAttribute('aria-label',NAME+' · 备份与同步');panel.setAttribute('aria-modal','true');panel.style.cssText='width:min(460px,100%);max-height:85vh;overflow:auto;background:#fff7fa;color:#352330;border-radius:18px;padding:18px;box-sizing:border-box;font:15px/1.5 system-ui,sans-serif;box-shadow:0 10px 40px #0003';
     shade.append(panel);document.body.append(shade);try{await render();}catch(e){panel.append(paragraph(readable(e)),button('关闭',()=>{shade.remove();panel=null;statusEl=null;}));}
   }
   function start(build) {
