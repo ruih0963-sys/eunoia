@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   if (window.AmoretBackup) return;
-  const SITE = location.pathname.startsWith('/eunoia') ? 'ashveil' : 'acheron';
+  const SITE = 'ashveil'; // Repository identity, independent of URL or WebView base path.
   const NAME = SITE === 'ashveil' ? 'Ashveil' : 'Acheron';
   const BASE = 'https://rosjyifyitywdwolxlso.supabase.co';
   const APIKEY = 'sb_publishable_dYHgX-kmIQckkV9SGmgCPw_oonYEXQW';
