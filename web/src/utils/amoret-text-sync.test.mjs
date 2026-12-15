@@ -236,3 +236,20 @@ test('repair pre-enrollment histories that differ, deduplicate shared rows, pres
  assert.equal(net.rows.length,count);
  assert.ok(!a.texts().includes('仅电脑已有')&&!b.texts().includes('仅电脑已有'));
 });
+
+test('large catch-up flushes per page and retries a failed page without duplicates',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice(),j=journal();
+ const sender=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:a.adapter,journal:journal()});
+ const batches=[];
+ const adapter={...b.adapter,applyBatch:events=>{batches.push(events.length);return b.adapter.applyBatch(events);}};
+ const receiver=createTextSyncCycle({site,conversation,transport:net.transport(),adapter,journal:j});
+ await sender.enroll();await receiver.enroll();
+ for(let i=0;i<105;i++)a.send('catch-up '+i);
+ await sender.tick();
+ b.failNextSave();
+ await assert.rejects(receiver.tick(),/flush failed/);
+ assert.equal((await j.read()).cursor,0);
+ assert.equal((await receiver.tick()).cursor,105);
+ assert.deepEqual(batches,[100,100,5]);
+ assert.deepEqual(b.texts().sort(),a.texts().sort());
+});

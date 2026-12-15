@@ -120,7 +120,8 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       let caughtUp=false;
       for(let page=0;page<5;page++) {
         const result=await transport.pull(state.cursor);
-        for(const entry of result.events) {
+        for(let i=0;i<result.events.length;i++) {
+          const entry=result.events[i];
           const raw=entry.payload;
           const event=raw.kind==='profile.field.set'?await verifyProfileEvent(site,raw):raw.kind==='message.mutate'?await verifyMutation(site,raw):raw.kind==='library.card.change'?await verifyCardChange(site,raw):raw.kind==='library.card.add'?await verifyCardEvent(site,raw):await verifyTextEvent(site,raw);
           if(event.conversation!==conversation){
@@ -169,12 +170,25 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
           if(state.tombstones?.[event.messageId]){
             state={...state,cursor:entry.seq};await journal.write(state);continue;
           }
-          const applied=await adapter.apply(event);
-          if(!applied || typeof applied.localKey!=='string')
+          // Batch consecutive appends only. A mutation must see all prior messages.
+          const batch=[event];
+          while(adapter.applyBatch && i+1<result.events.length){
+            const next=result.events[i+1].payload;
+            if(next.kind!=='message.text.append'||next.conversation!==conversation||state.tombstones?.[next.messageId])break;
+            batch.push(await verifyTextEvent(site,next));
+            i++;
+          }
+          const applied=adapter.applyBatch?await adapter.applyBatch(batch):[await adapter.apply(event)];
+          if(applied.length!==batch.length||applied.some(r=>typeof r?.localKey!=='string'))
             throw Error('Remote message not durably applied');
-          state={...state,cursor:entry.seq,seen:{...state.seen,[applied.localKey]:true},identities:{...state.identities,[applied.localKey]:event.messageId}};
-          await journal.write(state); // advance only after durable apply
-          if(applied.inserted)received++;
+          const seen={...state.seen},identities={...state.identities};
+          applied.forEach((r,index)=>{
+            seen[r.localKey]=true;
+            identities[r.localKey]=batch[index].messageId;
+            if(r.inserted)received++;
+          });
+          state={...state,cursor:result.events[i].seq,seen,identities};
+          await journal.write(state);
         }
         if(!result.hasMore){caughtUp=true;break;}
       }
@@ -209,7 +223,7 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
           state={...state,historyPublished:{}};await journal.write(state);
         }
       }
-      return {sent,received,cursor:state.cursor,conflicts:state.conflicts||0,historyRepairPending:repairHistory&&!state.historyRepairV1};
+      return {sent,received,cursor:state.cursor,...(!caughtUp?{pullPending:true}:{}),conflicts:state.conflicts||0,historyRepairPending:repairHistory&&!state.historyRepairV1};
     });
   }
   async function mutate(sourceId,op,value){

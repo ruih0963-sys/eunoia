@@ -18,7 +18,7 @@ test('scheduler: no overlap, retry backoff, offline and wake',async()=>{
  run:()=>{runs++;if(runs===1)return new Promise(r=>{resolveRun=r;});if(runs===2)throw Error('network');return {sent:1};}});
  s.start('conversation');assert.equal(s.status().state,'offline');assert.equal(runs,0);
  online=true;s.wake();s.wake();assert.equal(runs,1);assert.equal(s.status().busy,true);
- resolveRun({sent:1});await settle();assert.equal(s.status().state,'ready');assert.equal(timers.delay(),1000);
+ resolveRun({sent:1});await settle();assert.equal(s.status().state,'ready');assert.equal(timers.delay(),0);
  timers.fire();await settle();assert.equal(s.status().state,'retry');assert.equal(timers.delay(),2000);
  timers.fire();await settle();assert.equal(s.status().state,'ready');assert.equal(timers.delay(),1000);
  s.stop();assert.equal(timers.count(),0);assert.equal(s.status().state,'off');

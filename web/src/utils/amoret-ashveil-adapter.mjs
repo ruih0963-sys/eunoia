@@ -108,14 +108,18 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
     }
     check();return result;
   }
-  async function apply(event){
+  async function validateAppend(event){
     await verifyTextEvent(SITE,event);
     if(event.conversation!==conversation||!['me','contact'].includes(event.sender)||
       event.time%1000!==0||!/^\d+$/.test(event.sourceId)||
       !Number.isSafeInteger(Number(event.sourceId))||Number(event.sourceId)<=0)
       throw Error('Unsupported event or different contact');
+  }
+  async function apply(event){return (await applyBatch([event]))[0];}
+  async function applyBatch(events){
+    await Promise.all(events.map(validateAppend));
     check();
-    const result=db.transaction(()=>{
+    const results=db.transaction(()=>events.map(event=>{
       const mapped=db.prepare('SELECT * FROM amoret_text_sync_map WHERE message_id=?').get(event.messageId);
       if(mapped){
         if(mapped.contact_id!==contactId)throw Error('Cross-contact identity collision');
@@ -141,10 +145,10 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
       db.prepare('INSERT INTO amoret_text_sync_map(message_id,contact_id,local_id,local_key) VALUES(?,?,?,?)')
         .run(event.messageId,contactId,id,localKey);
       return {localKey,inserted,id};
-    })();
+    }))();
     if(!await flush())throw Error('Local SQLite flush failed');
-    try{await onApplied(contactId,result.id);}catch(e){console.warn('[amoret sync UI]',e);}
-    return result;
+    try{await onApplied(contactId,results.at(-1).id);}catch(e){console.warn('[amoret sync UI]',e);}
+    return results;
   }
   async function applyMutation(event){
     await verifyMutation(SITE,event);
@@ -229,5 +233,5 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
     }
     if(!await flush())throw Error('Local profile flush failed');
   }
-  return Object.freeze({snapshot,apply,applyMutation,seedLegacy,restoreCheckpoint,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
+  return Object.freeze({snapshot,apply,applyBatch,applyMutation,seedLegacy,restoreCheckpoint,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
 }

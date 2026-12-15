@@ -2,7 +2,7 @@
 export function createSyncScheduler({run,isOnline=()=>true,now=()=>Date.now(),
   setTimer=(fn,ms)=>setTimeout(fn,ms),clearTimer=id=>clearTimeout(id),
   interval=10000,maxBackoff=120000,onState=()=>{}}) {
-  let enabled=false,busy=false,timer=null,failures=0,scope=null,epoch=0;
+  let enabled=false,busy=false,wakePending=false,timer=null,failures=0,scope=null,epoch=0;
   let status={state:'off',lastSuccess:null,error:null};
   function report(p){status={...status,...p};try{onState({...status});}catch(_){}}
   function clear(){if(timer!==null){clearTimer(timer);timer=null;}}
@@ -12,12 +12,14 @@ export function createSyncScheduler({run,isOnline=()=>true,now=()=>Date.now(),
     clear();
     if(!isOnline()){report({state:'offline'});schedule(interval);return;}
     const activeEpoch=epoch,selected=scope;
-    busy=true;report({state:'syncing',error:null});
+    busy=true;wakePending=false;report({state:'syncing',error:null});
     let delay=interval;
     try{
       const result=await run(selected);
       if(activeEpoch!==epoch)return;
       failures=0;
+      if(wakePending||result?.pullPending)delay=0;
+      else if(result?.historyRepairPending)delay=Math.min(interval,1000);
       report({state:'ready',lastSuccess:now(),result,error:null});
     }catch(e){
       if(activeEpoch!==epoch)return;
@@ -37,6 +39,6 @@ export function createSyncScheduler({run,isOnline=()=>true,now=()=>Date.now(),
     void kick();
   }
   function stop(){enabled=false;scope=null;epoch++;clear();report({state:'off',error:null});}
-  function wake(){if(enabled&&!busy)void kick();}
+  function wake(){if(!enabled)return;if(busy)wakePending=true;else void kick();}
   return Object.freeze({start,stop,wake,status:()=>({...status,enabled,busy,scope})});
 }
