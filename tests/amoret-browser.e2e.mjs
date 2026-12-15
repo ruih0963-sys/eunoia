@@ -57,6 +57,8 @@ async function mock(route){
 }
 async function openDevice(device,seed=true){
  const ctx=await browser.newContext({serviceWorkers:'block'});
+ // Make randomized unrelated invitations deterministic for this sync-only scenario.
+ await ctx.addInitScript(()=>{Math.random=()=>0.99999;});
  contexts.push(ctx);
  await ctx.route('**/*',mock);
  const page=await ctx.newPage();
@@ -230,7 +232,33 @@ try{
  assert.equal(await legacy.evaluate(id=>window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='legacy history edited'").get().id===id,legacyInfo.messageId),true);
  const legacyBackup=await legacy.evaluate(async uid=>JSON.parse(await (await window.__amoretBuildBackupBlob(uid)).text()),uid);
  assert.equal(legacyBackup.scope.amoretLegacyIdentity.conversation,legacyConfig.conversation);
- assert.equal(await legacy.evaluate(p=>window.AmoretFreshRestore.matchScope(p),legacyBackup),null,'a remapped backup must not create a different canonical stream');
+ assert.equal(await legacy.evaluate(p=>window.AmoretFreshRestore.matchScope(p),legacyBackup),null,'an established device must not inherit a foreign cursor');
+ const cp=legacyBackup.scope.amoretCheckpoint;
+ assert.equal(cp.conversation,legacyConfig.conversation);assert.ok(cp.journal.cursor>0);
+ assert.ok(cp.mappings.some(m=>m.local_id===legacyInfo.messageId));
+ // Capture an encrypted queued mutation, then recover on an entirely new device.
+ await legacy.evaluate(({cfg,id})=>window.AmoretTextSyncPilot.run('mutate',cfg.contactId,cfg,{id,op:'edit',value:'queued checkpoint edit'}),{cfg:legacyConfig,id:legacyInfo.messageId});
+ const queuedPayload=await legacy.evaluate(async uid=>(await window.__amoretBuildBackupBlob(uid)).text(),uid);
+ const checkpoint=JSON.parse(queuedPayload).scope.amoretCheckpoint;
+ assert.equal(checkpoint.journal.outbox.length,1);
+ const checkpointName=Date.now()+'-'+'5'.repeat(32)+'-'+'b'.repeat(32)+'.amr';
+ const checkpointIV=randomBytes(12),checkpointCipher=createCipheriv('aes-256-gcm',Buffer.alloc(32,17),checkpointIV);
+ checkpointCipher.setAAD(Buffer.from(uid+'/'+site+'/'+checkpointName+'|0'));
+ snapshot={name:checkpointName,data:Buffer.concat([Buffer.from([65,77,82,49,0]),checkpointIV,checkpointCipher.update(queuedPayload,'utf8'),checkpointCipher.final(),checkpointCipher.getAuthTag()])};
+ const restoredLegacy=await openDevice('6'.repeat(32),false);
+ assert.equal((await restoredLegacy.evaluate(()=>window.AmoretBackup.firstRestore())).state,'restored');
+ await Promise.all([restoredLegacy.waitForEvent('load',{timeout:90000}),restoredLegacy.evaluate(()=>window.AmoretFreshRestore.afterRestore()).catch(e=>{if(!/context was destroyed|navigation/i.test(String(e)))throw e;})]);
+ await restoredLegacy.waitForFunction(()=>!!window.AmoretTextSyncAuto&&!!window.__eunoia?.db?.ready,{},{timeout:90000});
+ await restoredLegacy.evaluate(()=>window.AmoretBackup.maybeAutoSync());
+ await restoredLegacy.waitForFunction(()=>window.AmoretTextSyncAuto.configuration()?.checkpointRestore,{},{timeout:30000});
+ const restoredCfg=await restoredLegacy.evaluate(()=>{window.AmoretTextSyncAuto.pause();return window.AmoretTextSyncAuto.configuration();});
+ assert.equal(restoredCfg.conversation,legacyConfig.conversation);
+ await restoredLegacy.evaluate(cfg=>window.AmoretTextSyncPilot.run('syncOnce',cfg.contactId,cfg),restoredCfg);
+ await sync(a);assert.ok((await texts(a)).includes('queued checkpoint edit'));
+ assert.ok((await texts(restoredLegacy)).includes('preserve this unrelated chat'));
+ assert.ok(!(await texts(restoredLegacy)).includes('phone message'));
+ assert.equal(rows.filter(r=>r.event_id===checkpoint.journal.outbox[0].event_id).length,1);
+ snapshot=null;
  const first=await a.evaluate(()=>window.AmoretBackup.withSyncTransport(({claims})=>claims.background(['e2e'],60000)));
  const second=await b.evaluate(()=>window.AmoretBackup.withSyncTransport(({claims})=>claims.background(['e2e'],60000)));
  assert.equal(first,true);assert.equal(second,false);
