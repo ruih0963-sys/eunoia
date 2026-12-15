@@ -1,6 +1,18 @@
 // Append-only text sync pilot. Explicit enrollment; no timers or production activation.
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
+// Only bounded self-contained raster data URLs; no SVG, remote URLs or blob references.
+export function safeImage(value){return typeof value==='string'&&value.length<=550000&&/^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value);}
+export function safeVoice(value){return typeof value==='string'&&value.length<=550000&&/^data:audio\/(?:mpeg|mp3|wav|ogg|aac|mp4|webm);base64,[A-Za-z0-9+/]+={0,2}$/.test(value);}
+function validExtra(extra){
+ if(extra===undefined)return true;
+ if(!extra||typeof extra!=='object'||Array.isArray(extra))return false;
+ if(!['card','image','sticker','voice'].includes(extra.type))return false;
+ if(Object.keys(extra).some(k=>!['type','asset','duration'].includes(k)))return false;
+ if(extra.type==='card')return extra.asset===undefined&&extra.duration===undefined;
+ if(extra.type==='voice')return safeVoice(extra.asset)&&Number.isFinite(extra.duration)&&extra.duration>0&&extra.duration<=86400;
+ return safeImage(extra.asset)&&extra.duration===undefined;
+}
 export async function messageIdentity(parts) {
   const bytes = await crypto.subtle.digest('SHA-256', enc.encode(JSON.stringify(parts)));
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,'0')).join('');
@@ -10,15 +22,17 @@ export function assertTextEvent(p) {
       typeof p.messageId !== 'string' || !HEX.test(p.messageId) ||
       typeof p.conversation !== 'string' || !p.conversation || p.conversation.length > 300 ||
       typeof p.sender !== 'string' || !p.sender || p.sender.length > 300 ||
-      typeof p.text !== 'string' || !p.text.trim() || p.text.length > 200000 ||
+      typeof p.text !== 'string' || (!p.text.trim()&&!p.extra?.asset) || p.text.length > 200000 || !validExtra(p.extra) || (p.extra&&p.text.length>20000) ||
       !Number.isSafeInteger(p.time) || p.time < 0 || p.time > 8640000000000000 ||
       typeof p.sourceId !== 'string' || !p.sourceId || p.sourceId.length > 100)
     throw Error('Invalid text sync event');
   return p;
 }
-export async function makeTextEvent({site,conversation,sender,text,time,sourceId}) {
+export async function makeTextEvent({site,conversation,sender,text,time,sourceId,extra}) {
   const p={version:1,kind:'message.text.append',conversation,sender,text,time,sourceId};
-  p.messageId=await messageIdentity([site,conversation,sourceId,time,sender,text]);
+  const parts=[site,conversation,sourceId,time,sender,text];
+  if(extra!==undefined){p.extra=extra;parts.push([extra.type,extra.asset??null,extra.duration??null]);}
+  p.messageId=await messageIdentity(parts);
   return assertTextEvent(p);
 }
 export async function verifyTextEvent(site,p) {
