@@ -207,7 +207,7 @@
       c=await refresh(c);
       c={...c,lastAttempt:Date.now()};await persist(c);
       notice('正在读取本地备份，请勿关闭页面');
-      const blob=await adapter();
+      const blob=await adapter(c.session.user.id);
       if(!(blob instanceof Blob)||blob.size<20) throw new Error('本地备份未准备好');
       // The key was checked at login. Check again before upload to prevent mixed passphrases.
       await verifyKey(c);
