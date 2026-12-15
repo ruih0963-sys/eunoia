@@ -1,6 +1,6 @@
 import {makeProfileEvent,verifyProfileEvent,fieldDigest} from './amoret-sync-profile.mjs';
 // Append-only text sync pilot. Explicit enrollment; no timers or production activation.
-import {verifyMutation, makeMutation, createMutationQueue, makeCardEvent, verifyCardEvent} from './amoret-sync-mutations.mjs';
+import {verifyMutation, makeMutation, createMutationQueue, makeCardEvent, verifyCardEvent, makeCardChange, verifyCardChange} from './amoret-sync-mutations.mjs';
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 // Only bounded self-contained raster data URLs; no SVG, remote URLs or blob references.
@@ -121,7 +121,7 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
         const result=await transport.pull(state.cursor);
         for(const entry of result.events) {
           const raw=entry.payload;
-          const event=raw.kind==='profile.field.set'?await verifyProfileEvent(site,raw):raw.kind==='message.mutate'?await verifyMutation(site,raw):raw.kind==='library.card.add'?await verifyCardEvent(site,raw):await verifyTextEvent(site,raw);
+          const event=raw.kind==='profile.field.set'?await verifyProfileEvent(site,raw):raw.kind==='message.mutate'?await verifyMutation(site,raw):raw.kind==='library.card.change'?await verifyCardChange(site,raw):raw.kind==='library.card.add'?await verifyCardEvent(site,raw):await verifyTextEvent(site,raw);
           if(event.conversation!==conversation){
             state={...state,cursor:entry.seq};
             await journal.write(state);
@@ -136,7 +136,16 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
             state={...state,cursor:entry.seq,profile:{...state.profile,[event.field]:event.digest}};
             await journal.write(state);continue;
           }
+          if(event.kind==='library.card.change'){
+            if(!adapter.applyCardChange)throw Error('Card change adapter not ready');
+            await adapter.applyCardChange(event.text,event.replacement);
+            const seenCards={...state.seenCards,[event.cardId]:true};
+            if(event.nextId)seenCards[event.nextId]=true;
+            state={...state,cursor:entry.seq,seenCards,cardTombstones:{...state.cardTombstones,[event.cardId]:true}};
+            await journal.write(state);continue;
+          }
           if(event.kind==='library.card.add'){
+            if(state.cardTombstones?.[event.cardId]){state={...state,cursor:entry.seq};await journal.write(state);continue;}
             if(!adapter.applyCard)throw Error('Card adapter not ready');
             await adapter.applyCard(event.text);
             state={...state,cursor:entry.seq,seenCards:{...state.seenCards,[event.cardId]:true}};
@@ -186,5 +195,23 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       return {...result,queued:true};
     });
   }
-  return Object.freeze({enroll,tick,mutate});
+  async function mutateCard(text,replacement=null){
+    return exclusive(async()=>{
+      if(!adapter.applyCardChange||!adapter.snapshotCards)return {unsupported:true};
+      const state=await journal.read();
+      if(!state||state.version!==1)throw Error('Enroll before mutating cards');
+      const cards=await adapter.snapshotCards();
+      if(!cards.includes(text))return {unsupported:true};
+      if(replacement!==null&&cards.includes(replacement))throw Error('Replacement card already exists');
+      const p=await makeCardChange({site,conversation,text,replacement});
+      if(state.cardTombstones?.[p.cardId]||p.nextId&&state.cardTombstones?.[p.nextId])throw Error('Card identity previously deleted; needs review');
+      if(adapter.validateCardChange)await adapter.validateCardChange(text,replacement);
+      const seenCards={...state.seenCards,[p.cardId]:true};
+      if(p.nextId)seenCards[p.nextId]=true;
+      await journal.write({...state,seenCards,outbox:[...state.outbox,await transport.prepare(p)]});
+      await adapter.applyCardChange(text,replacement);
+      return {queued:true};
+    });
+  }
+  return Object.freeze({enroll,tick,mutate,mutateCard});
 }
