@@ -1,3 +1,4 @@
+import {checkpointRowsMatch} from './amoret-sync-checkpoint.mjs';
 import {pickFields,validField} from './amoret-sync-profile.mjs';
 import {makeTextEvent,verifyTextEvent,safeImage,safeVoice} from './amoret-text-sync.mjs';
 import {verifyMutation} from './amoret-sync-mutations.mjs';
@@ -42,6 +43,26 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
   db.exec(`CREATE TABLE IF NOT EXISTS amoret_legacy_source_ids (
     local_id INTEGER PRIMARY KEY, conversation TEXT NOT NULL, source_id INTEGER NOT NULL
   )`);
+  async function restoreCheckpoint(cp,validate){
+    check();
+    if(cp.contactId!==contactId||cp.conversation!==conversation||cp.localScope!==localScope||!validate())throw Error('Checkpoint history changed');
+    const rows=db.prepare('SELECT * FROM chat_messages').all();
+    if(!checkpointRowsMatch(cp,rows))throw Error('Checkpoint mappings do not match restored history');
+    db.transaction(()=>{
+      for(const m of cp.mappings){
+        const conflicts=db.prepare('SELECT * FROM amoret_text_sync_map WHERE local_id=? OR message_id=?').all(m.local_id,m.message_id);
+        if(conflicts.some(x=>x.message_id!==m.message_id||x.contact_id!==m.contact_id||x.local_id!==m.local_id||x.local_key!==m.local_key))throw Error('Checkpoint mapping conflict');
+        db.prepare('INSERT OR IGNORE INTO amoret_text_sync_map(message_id,contact_id,local_id,local_key) VALUES(?,?,?,?)').run(m.message_id,m.contact_id,m.local_id,m.local_key);
+      }
+      for(const a of cp.aliases){
+        const existing=db.prepare('SELECT * FROM amoret_legacy_source_ids WHERE local_id=?').get(a.local_id);
+        if(existing&&(existing.conversation!==conversation||existing.source_id!==a.source_id))throw Error('Checkpoint alias conflict');
+        db.prepare('INSERT OR IGNORE INTO amoret_legacy_source_ids(local_id,conversation,source_id) VALUES(?,?,?)').run(a.local_id,a.conversation,a.source_id);
+      }
+    })();
+    if(!await flush())throw Error('Checkpoint mapping flush failed');
+    if(!validate())throw Error('Checkpoint history changed during recovery');
+  }
   async function seedLegacy(pairs,remoteRows,validate){
     check();
     const remote=new Map(remoteRows.map(m=>[m.id,m]));
@@ -208,5 +229,5 @@ export function createAshveilTextAdapter({db,contactId,canonicalConversation=nul
     }
     if(!await flush())throw Error('Local profile flush failed');
   }
-  return Object.freeze({snapshot,apply,applyMutation,seedLegacy,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
+  return Object.freeze({snapshot,apply,applyMutation,seedLegacy,restoreCheckpoint,snapshotCards,applyCard,validateCardChange,applyCardChange,snapshotProfile,applyProfile});
 }
