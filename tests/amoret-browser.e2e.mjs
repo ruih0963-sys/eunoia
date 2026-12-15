@@ -40,12 +40,14 @@ async function mock(route){
  }
  if(u.pathname==='/rest/v1/amoret_sync_events'){
   if(body){
-   assert.equal(body.site,site);assert.ok(!('user_id' in body));assert.ok(typeof body.envelope==='string');
-   if(!rows.some(r=>r.event_id===body.event_id&&r.site===body.site))rows.push({...body,seq:rows.length+1});
+   for(const item of [body].flat()){
+    assert.equal(item.site,site);assert.ok(!('user_id' in item));assert.ok(typeof item.envelope==='string');
+    if(!rows.some(r=>r.event_id===item.event_id&&r.site===item.site))rows.push({...item,seq:rows.length+1});
+   }
    return reply([]);
   }
   const id=u.searchParams.get('event_id')?.slice(3),after=Number(u.searchParams.get('seq')?.slice(3)||0);
-  return reply(rows.filter(r=>r.site===site&&(!id||r.event_id===id)&&r.seq>after).slice(0,Number(u.searchParams.get('limit')||100)));
+  return reply(rows.filter(r=>r.site===site&&(!id||r.event_id===id||id.slice(1,-1).split(',').includes(r.event_id))&&r.seq>after).slice(0,Number(u.searchParams.get('limit')||100)));
  }
  if(u.pathname==='/rest/v1/amoret_sync_claims'){
   if(body){const k=body.site+'/'+body.claim_key;if(claims.has(k))return reply([]);claims.set(k,body.token);return reply([{token:body.token}]);}
@@ -292,6 +294,12 @@ try{
  },site);
  assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.configuration().paused),true);
  assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.status().enabled),false);
+ // Start the other device once and let foreground sync deliver new messages.
+ await a.evaluate(async s=>{
+   const id=s==='ashveil'?window.__eunoia.db.prepare("SELECT id FROM contacts WHERE kind='person' ORDER BY id LIMIT 1").get().id:undefined;
+   await window.AmoretTextSyncAuto.start(id);
+ },site);
+ await a.waitForFunction(()=>window.AmoretTextSyncAuto.status().state==='ready');
  // Exercise actual send path, not an injected database row.
  await b.evaluate(async s=>{
    const ctl=window.AmoretTextSyncAuto;
@@ -308,13 +316,22 @@ try{
  },site);
  await b.waitForFunction(s=>s==='acheron'?messages.some(m=>m.text==='real send path regression'):!!window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='real send path regression'").get(),site,{timeout:30000});
  let received=false;
- for(let i=0;i<40;i++){
-   await sync(a);
+ for(let i=0;i<12;i++){
    if((await texts(a)).includes('real send path regression')){received=true;break;}
    await new Promise(r=>setTimeout(r,500));
  }
  assert.equal(received,true,'actual user send must reach other device');
  assert.equal((await texts(a)).filter(t=>t==='real send path regression').length,1);
+ await a.evaluate(async s=>{
+   if(s==='acheron'){settings.replyEnabled=false;sendMessage('automatic return trip');}
+   else {
+     const {db,api}=window.__eunoia,id=window.AmoretTextSyncAuto.configuration().contactId;
+     db.prepare('UPDATE contact_settings SET blocked=1 WHERE contact_id=?').run(id);
+     await api.sendMessage(id,'automatic return trip');
+   }
+ },site);
+ await b.waitForFunction(s=>s==='acheron'?messages.some(m=>m.text==='automatic return trip'):!!window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='automatic return trip'").get(),site,{timeout:6000});
+ await a.evaluate(()=>window.AmoretTextSyncAuto.pause());
  // Verify a real ordinary local send is read AND answered even if
  // the cloud is unavailable, while sync stays enabled.
  await b.waitForFunction(()=>!window.AmoretTextSyncAuto.status().busy,{},{timeout:30000});

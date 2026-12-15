@@ -199,7 +199,8 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       if(repairHistory&&caughtUp&&!state.historyRepairV1){
         const present=await snapshot(),published={...state.historyPublished},pending=[];
         let remaining=0;
-        for(const row of present){
+        // Start with recent history, preserving order within each upload.
+        for(const row of present.reverse()){
           if(published[row.localKey])continue;
           const id=row.event.messageId,original=state.identities?.[row.localKey];
           if((row.remote&&!row.historicalAlias)||original!==id||
@@ -207,16 +208,21 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
             published[row.localKey]=true;continue;
           }
           if(pending.length>=40){remaining++;continue;}
-          pending.push(await transport.prepare(await verifyTextEvent(site,row.event)));
+          pending.unshift(await transport.prepare(await verifyTextEvent(site,row.event)));
           published[row.localKey]=true;
         }
         state={...state,historyPublished:published,historyRepairV1:remaining===0,
           outbox:[...state.outbox,...pending]};
         await journal.write(state);
         while(state.outbox.length){
-          await transport.publish(state.outbox[0]);
-          state={...state,outbox:state.outbox.slice(1)};
-          await journal.write(state);sent++;
+          let count=1,bytes=state.outbox[0].envelope.length;
+          while(transport.publishHistory&&count<state.outbox.length&&bytes+state.outbox[count].envelope.length<=1000000){
+            bytes+=state.outbox[count++].envelope.length;
+          }
+          if(count===1)await transport.publish(state.outbox[0]);
+          else await transport.publishHistory(state.outbox.slice(0,count));
+          state={...state,outbox:state.outbox.slice(count)};
+          await journal.write(state);sent+=count;
         }
         // Avoid retaining a second per-message index once the backfill is done.
         if(state.historyRepairV1&&Object.keys(state.historyPublished||{}).length){

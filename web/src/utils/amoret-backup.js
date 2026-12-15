@@ -394,6 +394,26 @@
     }catch(e){console.debug('[amoret diagnostics] unavailable');}
     finally{diagnosticBusy=false;}
   }
+  // Check the cloud sequence without rehashing or rewriting the entire local
+  // conversation on every foreground poll. The normal cycle still verifies,
+  // decrypts and persists every event, and handles offline retries.
+  let probing=false;
+  async function checkForMessages(){
+    if(probing||document.hidden||navigator.onLine===false)return;
+    const ctl=window.AmoretTextSyncAuto,st=ctl?.status();
+    const cursor=st?.result?.cursor;
+    if(!st?.enabled||st.busy||st.state!=='ready'||!Number.isSafeInteger(cursor))return;
+    probing=true;
+    try{
+      const c=current;
+      if(!c?.session||c.session.user.id!==st.scope.userId||c.session.expires_at<=Date.now())return;
+      const rows=await (await request('/rest/v1/amoret_sync_events?select=seq&site=eq.'+SITE+'&seq=gt.'+cursor+'&limit=1',
+        {token:c.session.access_token,timeout:4000})).json();
+      const latest=ctl.status();
+      if(rows.length&&latest.scope===st.scope&&latest.enabled&&!latest.busy&&latest.result?.cursor===cursor)ctl.syncNow();
+    }catch(_){/* The periodic full cycle handles network and auth errors. */}
+    finally{probing=false;}
+  }
   function start(build) {
     adapter=build;if(started)return;started=true;
     // Only opt-in users are scheduled. Never navigate, reload, restore or touch chat state.
@@ -408,6 +428,7 @@
     setInterval(tryAuto,60000);
     setTimeout(reportSyncHealth,10000);
     setInterval(reportSyncHealth,30000);
+    setInterval(checkForMessages,1500);
     window.addEventListener('online',tryAuto);
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)tryAuto();});
     setTimeout(()=>runBackup(),30000);

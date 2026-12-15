@@ -75,6 +75,26 @@ export function createSyncTransport({site, userId, key, request}) {
       throw Error('Event identity conflict or write not confirmed');
     return safeSeq(rows[0].seq);
   }
+  // One PostgREST insert plus one read-back for a bounded history batch.
+  // Retry the original encrypted envelopes after a lost or partial response.
+  async function publishHistory(batch){
+    if(!batch.length||batch.length>40)throw Error('Invalid history batch');
+    const ids=[];
+    for(const row of batch){
+      const {eventId,payload}=await decode({...row,seq:0});
+      if(payload.kind!=='message.text.append')throw Error('Invalid history event');
+      ids.push(eventId);
+    }
+    if(new Set(ids).size!==batch.length)throw Error('Duplicate history ID');
+    await request(path({on_conflict:'user_id,site,event_id'}),{
+      method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},
+      body:batch.map(({event_id,envelope})=>({site,event_id,envelope}))
+    });
+    const rows=await (await request(path({select:'event_id,envelope',site:'eq.'+site,
+      event_id:'in.('+ids.join(',')+')',limit:String(ids.length)}))).json();
+    const confirmed=new Map(rows.map(r=>[r.event_id,r.envelope]));
+    if(batch.some(r=>confirmed.get(r.event_id)!==r.envelope))throw Error('History write not confirmed');
+  }
   // Only advance the caller's durable cursor after applying ALL returned events
   // successfully and idempotently. A failed decryption must stop, not skip.
   async function pull(after = 0) {
@@ -94,5 +114,5 @@ export function createSyncTransport({site, userId, key, request}) {
     }
     return {events, nextCursor:cursor, hasMore:rows.length === LIMIT};
   }
-  return Object.freeze({prepare,publish,pull});
+  return Object.freeze({prepare,publish,publishHistory,pull});
 }

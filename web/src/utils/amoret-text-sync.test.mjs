@@ -15,13 +15,16 @@ async function network(site){
  const request=async(path,options={})=>{
   const p=new URL(path,'https://example.invalid').searchParams;
   if(options.method==='POST'){
-   const row=options.body;
+   for(const row of [options.body].flat()){
    if(!rows.some(x=>x.event_id===row.event_id&&x.site===row.site))rows.push({...row,seq:rows.length+1});
+   }
    if(lose){lose=false;throw Error('offline after upload');}
    return {};
   }
-  const s=p.get('site')?.slice(3), id=p.get('event_id')?.slice(3), after=Number(p.get('seq')?.slice(3)||0);
-  return {json:async()=>rows.filter(r=>r.site===s&&(!id||r.event_id===id)&&r.seq>after).slice(0,Number(p.get('limit')))};
+  const filter=p.get('event_id');
+  const ids=filter?.startsWith('in.(')?filter.slice(4,-1).split(','):filter?[filter.slice(3)]:null;
+  const s=p.get('site')?.slice(3), after=Number(p.get('seq')?.slice(3)||0);
+  return {json:async()=>rows.filter(r=>r.site===s&&(!ids||ids.includes(r.event_id))&&r.seq>after).slice(0,Number(p.get('limit')))};
  };
  return {rows,lose:()=>{lose=true},transport:()=>createSyncTransport({site,userId:uid,key,request})};
 }
@@ -252,4 +255,18 @@ test('large catch-up flushes per page and retries a failed page without duplicat
  assert.equal((await receiver.tick()).cursor,105);
  assert.deepEqual(batches,[100,100,5]);
  assert.deepEqual(b.texts().sort(),a.texts().sort());
+});
+
+test('first repair uploads recent history first and catches up without echo',async()=>{
+ const net=await network(site),a=makeDevice(),b=makeDevice();
+ for(let i=0;i<52;i++)a.send('recent '+i);
+ const create=d=>createTextSyncCycle({site,conversation,transport:net.transport(),adapter:d.adapter,journal:journal(),repairHistory:true});
+ const ac=create(a),bc=create(b);
+ await ac.enroll();await bc.enroll();
+ assert.equal((await ac.tick()).historyRepairPending,true);
+ await bc.tick();
+ assert.ok(b.texts().includes('recent 51'));
+ assert.ok(!b.texts().includes('recent 0'));
+ await ac.tick();await bc.tick();
+ assert.deepEqual(a.texts().sort(),b.texts().sort());
 });
