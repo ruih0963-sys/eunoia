@@ -145,10 +145,16 @@
   const randomId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
   // Automatic restore is restricted to the site's verified fresh-install adapter.
   // It never falls back to the normal overwrite importer on an existing device.
+  // Do not start automatic enrollment or backup while restore is preparing
+  // a database reload. Keep the guard until navigation on success.
+  let restoring=false, restoreNeedsReload=false;
   async function firstRestore(){
     if(!window.AmoretFreshRestore)return {state:'adapter-not-ready'};
-    const {recoverFirstLogin}=await import('./amoret-first-restore.mjs');
-    return lock(async()=>{
+    if(restoring||restoreNeedsReload)return {state:'restore-in-progress'};
+    restoring=true;
+    try{
+      const {recoverFirstLogin}=await import('./amoret-first-restore.mjs');
+      const outcome=await lock(async()=>{
       const c=await refresh(await config());
       const siteAdapter=window.AmoretFreshRestore;
       const result=await recoverFirstLogin({
@@ -163,8 +169,11 @@
         validate:p=>siteAdapter.validate(p),restore:(p,guard)=>siteAdapter.restore(p,guard),
         markDone:async name=>{const latest=await config();if(latest?.session.user.id!==c.session.user.id)throw Error('账户已变化');await persist({...latest,firstRestore:name});}
       });
+      if(result.state==='restored')restoreNeedsReload=true;
       return result;
     });
+    return outcome;
+    }finally{restoring=false;}
   }
   let autoEnrolling=false;
   // Default activation is safe only for a conversation whose identity and
@@ -172,10 +181,11 @@
   // local conversation or silently override an explicit pause/disable.
   async function maybeAutoSync(){
     const ctl=window.AmoretTextSyncAuto, siteAdapter=window.AmoretFreshRestore;
-    if(autoEnrolling||!ctl?.autoEligible()||!siteAdapter?.matchScope)return {state:'not-eligible'};
+    if(restoring||restoreNeedsReload||autoEnrolling||!ctl?.autoEligible()||!siteAdapter?.matchScope)return {state:'not-eligible'};
     autoEnrolling=true;
     try{
       const snapshot=await lock(async()=>{
+        if(restoring||restoreNeedsReload)return null;
         let c=await config();if(!c?.key||!c.session)return null;
         c=await refresh(c);
         const rows=snapshots(await list(c));
@@ -186,11 +196,13 @@
         if(blob.size>100*1024*1024)throw Error('备份过大，无法自动验证同步范围');
         return {userId:c.session.user.id,restoredHere:c.firstRestore===row.name,payload:JSON.parse((await blob.text()).replace(/^\uFEFF/,''))};
       });
+      if(restoring||restoreNeedsReload)return {state:'restore-in-progress'};
       if(!snapshot)return {state:'no-backup'};
       const selection=await siteAdapter.matchScope(snapshot.payload,{userId:snapshot.userId,restoredHere:snapshot.restoredHere});
       if(!selection)return {state:'baseline-not-matched'};
-      if(!ctl.autoEligible())return {state:'not-eligible'};
+      if(restoring||restoreNeedsReload||!ctl.autoEligible())return {state:'not-eligible'};
       const current=await config();
+      if(restoring||restoreNeedsReload)return {state:'restore-in-progress'};
       if(current?.session.user.id!==snapshot.userId)return {state:'account-changed'};
       const ok=await ctl.autoStart({...selection,userId:snapshot.userId});
       if(ok)notice('已自动开启双设备同步');
@@ -198,9 +210,10 @@
     }finally{autoEnrolling=false;}
   }
   async function runBackup(manual=false) {
-    if(busy || !adapter) return;
+    if(busy || restoring || restoreNeedsReload || !adapter) return;
     busy=true;
     try {await lock(async()=>{
+      if(restoring||restoreNeedsReload)return;
       let c=await config();
       if(!c || !c.key || (!manual&&!c.enabled)) return;
       if(!manual && (Date.now()-(c.lastAttempt||0)<300000 || Date.now()-(c.lastSuccess||0)<DAY)) return;
@@ -292,7 +305,7 @@
         await authorizeAccount(s,invite.value);
         const next={session:s,key:await derive(pass.value,s.user.id),device:randomId(),enabled:false,lastSuccess:0,lastAttempt:0,lastError:''};
         await verifyKey(next);await persist(next);pwd.value='';pass.value='';invite.value='';await render();
-        try{const r=await firstRestore();if(r.state==='restored'){notice('历史记录已自动恢复');window.AmoretFreshRestore?.afterRestore?.();}else if(r.state==='existing-local-data'||r.state==='local-changed')notice('本机已有数据，已保留原记录，不自动覆盖。');}catch(e){notice('自动恢复未完成：'+readable(e));}
+        try{const r=await firstRestore();if(r.state==='restored'){notice('历史记录已自动恢复');window.AmoretFreshRestore?.afterRestore?.();return;}else if(r.state==='existing-local-data'||r.state==='local-changed')notice('本机已有数据，已保留原记录，不自动覆盖。');}catch(e){notice('自动恢复未完成：'+readable(e));}
         try{await maybeAutoSync();}catch(e){notice('自动同步暂未开启：'+readable(e));}
       })));
       return;
