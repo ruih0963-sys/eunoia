@@ -1,3 +1,4 @@
+import {makeProfileEvent,verifyProfileEvent,fieldDigest} from './amoret-sync-profile.mjs';
 // Append-only text sync pilot. Explicit enrollment; no timers or production activation.
 import {verifyMutation, makeMutation, createMutationQueue, makeCardEvent, verifyCardEvent} from './amoret-sync-mutations.mjs';
 const HEX = /^[0-9a-f]{64}$/;
@@ -61,6 +62,12 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
     }
     return rows;
   }
+  async function profileHashes(){
+    const fields=adapter.snapshotProfile?await adapter.snapshotProfile():{};
+    const hashes={};
+    for(const [k,v] of Object.entries(fields))hashes[k]=await fieldDigest(site,conversation,k,v);
+    return {fields,hashes};
+  }
   async function exclusive(fn) {
     if(running) throw Error('Sync cycle already running');
     running=true;
@@ -74,7 +81,7 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
       const identities=Object.fromEntries(rows.map(r=>[r.localKey,r.originId||r.event.messageId]));
       const cards=adapter.snapshotCards?await adapter.snapshotCards():[];
       const seenCards=Object.fromEntries(await Promise.all(cards.map(async text=>[(await makeCardEvent({site,conversation,text})).cardId,true])));
-      await journal.write({version:1,seen,identities,seenCards,tombstones:{},cursor:0,outbox:[]});
+      await journal.write({version:1,seen,identities,seenCards,tombstones:{},profile:(await profileHashes()).hashes,cursor:0,outbox:[]});
       return {baseline:rows.length};
     });
   }
@@ -94,7 +101,12 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
         const card=await makeCardEvent({site,conversation,text});
         if(!Object.hasOwn(seenCards,card.cardId)){outbox.push(await transport.prepare(card));seenCards[card.cardId]=true;}
       }}
-      state={...state,seen,identities,seenCards,outbox};
+      const {fields,hashes}=await profileHashes();
+      if(state.profile)for(const [field,value] of Object.entries(fields)){
+        if(Object.hasOwn(state.profile,field)&&state.profile[field]!==hashes[field])
+          outbox.push(await transport.prepare(await makeProfileEvent({site,conversation,field,value})));
+      }
+      state={...state,seen,identities,seenCards,profile:hashes,outbox};
       await journal.write(state); // durable before network
       let sent=0,received=0;
       while(state.outbox.length) {
@@ -109,11 +121,20 @@ export function createTextSyncCycle({site,conversation,transport,adapter,journal
         const result=await transport.pull(state.cursor);
         for(const entry of result.events) {
           const raw=entry.payload;
-          const event=raw.kind==='message.mutate'?await verifyMutation(site,raw):raw.kind==='library.card.add'?await verifyCardEvent(site,raw):await verifyTextEvent(site,raw);
+          const event=raw.kind==='profile.field.set'?await verifyProfileEvent(site,raw):raw.kind==='message.mutate'?await verifyMutation(site,raw):raw.kind==='library.card.add'?await verifyCardEvent(site,raw):await verifyTextEvent(site,raw);
           if(event.conversation!==conversation){
             state={...state,cursor:entry.seq};
             await journal.write(state);
             continue;
+          }
+          if(event.kind==='profile.field.set'){
+            if(!adapter.applyProfile)throw Error('Profile adapter not ready');
+            const current=(await profileHashes()).hashes[event.field];
+            // Never overwrite a local change made during a network request.
+            if(current!==state.profile?.[event.field]&&current!==event.digest)throw Error('Local settings changed during sync; retry');
+            await adapter.applyProfile(event.field,event.value);
+            state={...state,cursor:entry.seq,profile:{...state.profile,[event.field]:event.digest}};
+            await journal.write(state);continue;
           }
           if(event.kind==='library.card.add'){
             if(!adapter.applyCard)throw Error('Card adapter not ready');
