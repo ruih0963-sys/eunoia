@@ -140,10 +140,32 @@ try{
  snapshot={name,data:Buffer.concat([Buffer.from([65,77,82,49,0]),iv,body])};
  const existing=await a.evaluate(()=>window.AmoretBackup.firstRestore());
  assert.equal(existing.state,'existing-local-data','existing device must not be overwritten');
+ // Existing installation with the original IDs must enroll without another import.
+ assert.equal(await b.evaluate(async()=> (await window.AmoretBackup.maybeAutoSync()).state),'started');
+ await b.evaluate(()=>window.AmoretTextSyncAuto.pause());
+ assert.deepEqual(await texts(b),['fixture history']);
+ // Actual legacy merge rewrites message primary keys. Verify non-destructive rejection.
+ const old=await openDevice('4'.repeat(32),false);
+ await old.evaluate(async json=>{
+   const {db,dbm,api}=window.__eunoia;
+   const c=db.prepare("SELECT id FROM contacts WHERE kind='person' ORDER BY id LIMIT 1").get();
+   db.prepare("INSERT INTO chat_messages(contact_id,sender,content_type,text,created_at) VALUES(?,'me','text','unrelated local history',900)").run(c.id);
+   if(!await dbm.flushNow())throw Error('Fixture flush failed');
+   await api.importBackup(JSON.parse(json.replace(/^\uFEFF/,'')),'merge');
+ },payload);
+ const before=await texts(old);
+ assert.ok(before.includes('unrelated local history')&&before.includes('fixture history'));
+ const oldResult=await old.evaluate(()=>window.AmoretBackup.maybeAutoSync());
+ assert.equal(oldResult.state,'baseline-not-matched');
+ assert.equal(await old.evaluate(()=>window.AmoretTextSyncAuto.configuration()),null);
+ assert.deepEqual(await texts(old),before);
  const c=await openDevice('3'.repeat(32),false);
  const restored=await c.evaluate(()=>window.AmoretBackup.firstRestore());
  assert.equal(restored.state,'restored','pristine device must restore actual exported history');
- await c.evaluate(()=>window.AmoretFreshRestore.afterRestore()).catch(e=>{if(!/context was destroyed|navigation/i.test(String(e)))throw e;});
+ await Promise.all([
+   c.waitForEvent('load',{timeout:90000}),
+   c.evaluate(()=>window.AmoretFreshRestore.afterRestore()).catch(e=>{if(!/context was destroyed|navigation/i.test(String(e)))throw e;})
+ ]);
  await c.waitForFunction(s=>!!window.AmoretTextSyncAuto&&(s==='acheron'?typeof amoretLoadedSession!=='undefined'&&amoretLoadedSession==='amoret-e2e-fixture':!!window.__eunoia?.db?.ready&&!!window.__eunoia.db.prepare("SELECT id FROM chat_messages WHERE text='fixture history'").get()),site,{timeout:90000});
  assert.deepEqual(await texts(c),['fixture history']);
  await c.evaluate(()=>window.AmoretBackup.maybeAutoSync());
