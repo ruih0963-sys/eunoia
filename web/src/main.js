@@ -105,7 +105,7 @@ window.AmoretBackup.start(() => window.__amoretBuildBackupBlob())
 // Explicit development pilot; no auto-enrollment, timers or production activation.
 window.AmoretTextSyncPilot = Object.freeze({
   async run(action,contactId,expected=null,mutation=null) {
-    if (!['enroll','ensureEnrollment','syncOnce','mutate'].includes(action)) throw Error('Invalid pilot action')
+    if (!['enroll','ensureEnrollment','syncOnce','mutate','mutateCard'].includes(action)) throw Error('Invalid pilot action')
     await dbReady
     if (!canAutoBackup()) throw Error('Database not ready')
     const [{default:db,flushNow},{createAshveilTextAdapter},{createTextSyncCycle},{createSyncJournal},{useChatStore}] = await Promise.all([
@@ -130,9 +130,10 @@ window.AmoretTextSyncPilot = Object.freeze({
       const journal=createSyncJournal({userId,site,conversation})
       const cycle=createTextSyncCycle({site,conversation,transport,adapter,journal})
       if(action==='mutate')return cycle.mutate(mutation.id,mutation.op,mutation.value)
+      if(action==='mutateCard')return cycle.mutateCard(mutation.text,mutation.replacement)
       if(action==='ensureEnrollment')return (await journal.read())?{existing:true}:cycle.enroll()
       return action==='enroll'?cycle.enroll():cycle.tick()
-    },{localOnly:action==='mutate'})
+    },{localOnly:action==='mutate'||action==='mutateCard'})
   }
 })
 
@@ -219,4 +220,14 @@ window.AmoretFreshRestore.matchScope=async payload=>{
     if(sameMessageBaseline(local,remote,ashveilBaseline))matches.push({contactId:c.id,conversation:amoretContactScope(c.id)});
   }
   return matches.length===1?matches[0]:null;
+};
+
+window.AmoretSyncCardChange=async(id,replacement=null)=>{
+ const c=window.AmoretTextSyncAuto?.configuration();
+ if(!c||!canAutoBackup())return false;
+ const row=syncDb.prepare("SELECT content,owner_contact_id FROM cards WHERE id=? AND scope='contact' AND category='main' AND group_id IS NULL AND coalesce(asset_path,'')='' AND coalesce(blocked,0)=0").get(Number(id));
+ if(!row||Number(row.owner_contact_id)!==Number(c.contactId))return false;
+ const result=await window.AmoretTextSyncPilot.run('mutateCard',c.contactId,c,{text:row.content,replacement});
+ if(result.queued)window.AmoretTextSyncAuto.syncNow();
+ return !!result.queued;
 };
