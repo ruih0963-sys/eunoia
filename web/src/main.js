@@ -90,11 +90,19 @@ if (isWebView()) {
     if (!canAutoBackup()) throw new Error('数据库正在恢复，请稍后再试')
     const data = buildBackup({ type: 'full' })
     const sync=window.AmoretTextSyncAuto?.configuration();
-    if(sync&&sync.userId===userId&&sync.localScope&&sync.localScope!==sync.conversation){
-      // Preserve the provenance in the encrypted full snapshot. Until a cloud
-      // checkpoint can restore identity mappings too, do not use this snapshot
-      // as a new canonical identity; ordinary history recovery remains available.
-      data.scope.amoretLegacyIdentity={version:1,contactId:sync.contactId,localScope:sync.localScope,conversation:sync.conversation};
+    if(sync&&sync.userId===userId){
+      const localScope=sync.localScope||sync.conversation;
+      const {createSyncJournal}=await import('./utils/amoret-sync-journal.mjs');
+      const {validateCheckpoint,checkpointRowsMatch}=await import('./utils/amoret-sync-checkpoint.mjs');
+      const journal=await createSyncJournal({userId,site:'ashveil',conversation:sync.conversation}).read();
+      if(!journal)throw Error('同步进度尚未保存，稍后备份');
+      const mappings=syncDb.prepare('SELECT * FROM amoret_text_sync_map WHERE contact_id=?').all(sync.contactId);
+      const aliases=syncDb.prepare('SELECT l.* FROM amoret_legacy_source_ids l JOIN amoret_text_sync_map m ON m.local_id=l.local_id WHERE m.contact_id=?').all(sync.contactId);
+      const identity={userId,site:'ashveil',contactId:sync.contactId,localScope,conversation:sync.conversation};
+      const checkpoint=validateCheckpoint({version:1,...identity,journal,mappings,aliases},identity);
+      if(!checkpointRowsMatch(checkpoint,data.tables.chat_messages))throw Error('备份与同步映射不一致，稍后重试');
+      data.scope.amoretCheckpoint=checkpoint;
+      if(localScope!==sync.conversation)data.scope.amoretLegacyIdentity={version:1,contactId:sync.contactId,localScope,conversation:sync.conversation};
     }
     const error = validateBackup(data)
     if (error) throw new Error(error)
@@ -142,6 +150,16 @@ window.AmoretTextSyncPilot = Object.freeze({
       if(action==='ensureEnrollment'){
         if(await journal.read())return {existing:true};
         const verified=amoretVerifiedLegacy;
+        if(expected?.checkpointRestore){
+          const v=amoretVerifiedCheckpoint;
+          if(!v||v.cp.userId!==userId||v.cp.contactId!==id||v.cp.conversation!==conversation||v.cp.localScope!==localScope)throw Error('Checkpoint not verified');
+          const {sameMessageBaseline,ashveilBaseline}=await import('./utils/amoret-auto-enroll.mjs');
+          const validate=()=>canAutoBackup()&&amoretContactScope(id)===localScope&&sameMessageBaseline(db.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(id),v.remote,ashveilBaseline);
+          await adapter.restoreCheckpoint(v.cp,validate);
+          await journal.write(v.cp.journal);
+          amoretVerifiedCheckpoint=null;
+          return {restored:true,cursor:v.cp.journal.cursor};
+        }
         if(expected?.legacyMigration){
           if(!verified||verified.conversation!==conversation||verified.localScope!==localScope||verified.contactId!==id)throw Error('Legacy migration not verified');
           const {matchAshveilLegacy}=await import('./utils/amoret-auto-enroll.mjs');
@@ -165,7 +183,7 @@ window.AmoretTextSyncPilot = Object.freeze({
 
 import {createPilotController} from './utils/amoret-sync-controller.mjs'
 import syncDb from './local/db.js'
-let amoretVerifiedLegacy=null;
+let amoretVerifiedLegacy=null,amoretVerifiedCheckpoint=null;
 function amoretContactScope(id) {
   if(!canAutoBackup())return null
   const c=syncDb.prepare('SELECT id,kind,created_at FROM contacts WHERE id=?').get(Number(id))
@@ -185,6 +203,11 @@ window.AmoretTextSyncAuto=createPilotController({
         return {...old,localScope};
       if(typeof selection==='object'){
         if(selection.userId!==userId||(selection.localScope||selection.conversation)!==localScope)throw Error('自动同步联系人发生变化');
+        if(selection.checkpointRestore){
+          const v=amoretVerifiedCheckpoint;
+          if(!v||v.cp.userId!==userId||v.cp.contactId!==Number(id)||v.cp.localScope!==localScope||v.cp.conversation!==selection.conversation)throw Error('Checkpoint identity not verified');
+          return {userId,conversation:v.cp.conversation,localScope,contactId:Number(id),checkpointRestore:true};
+        }
         if(selection.legacyMigration){
           const v=amoretVerifiedLegacy;
           if(!v||v.localScope!==localScope||v.conversation!==selection.conversation||v.contactId!==Number(id))throw Error('旧会话映射未验证');
@@ -246,12 +269,27 @@ window.AmoretFreshRestore={
   afterRestore(){location.reload();}
 };
 
-window.AmoretFreshRestore.matchScope=async payload=>{
+window.AmoretFreshRestore.matchScope=async (payload,provenance=null)=>{
   await dbReady;
-  amoretVerifiedLegacy=null;
+  amoretVerifiedLegacy=null;amoretVerifiedCheckpoint=null;
   if(!canAutoBackup()||payload?.app!=='eunoia'||payload.scope?.type!=='full'||!Array.isArray(payload.tables?.contacts)||!Array.isArray(payload.tables?.chat_messages))return null;
-  if(payload.scope.amoretLegacyIdentity!==undefined)return null; // Never split the stream using remapped backup IDs.
   const {sameMessageBaseline,ashveilBaseline,matchAshveilLegacy}=await import('./utils/amoret-auto-enroll.mjs');
+  if(payload.scope.amoretCheckpoint!==undefined){
+    // Only an exact snapshot restored by the guarded fresh-device importer
+    // can transfer a cursor. An existing device must not skip its own events.
+    if(!provenance?.restoredHere||!provenance.userId)return null;
+    const raw=payload.scope.amoretCheckpoint;
+    const {validateCheckpoint,checkpointRowsMatch}=await import('./utils/amoret-sync-checkpoint.mjs');
+    const localScope=amoretContactScope(raw?.contactId);
+    if(!localScope)return null;
+    const cp=validateCheckpoint(raw,{userId:provenance.userId,site:'ashveil',contactId:raw.contactId,localScope,conversation:raw.conversation});
+    const remote=payload.tables.chat_messages.filter(m=>m.contact_id===cp.contactId);
+    const local=syncDb.prepare('SELECT * FROM chat_messages WHERE contact_id=?').all(cp.contactId);
+    if(!sameMessageBaseline(local,remote,ashveilBaseline)||!checkpointRowsMatch(cp,syncDb.prepare('SELECT * FROM chat_messages').all()))return null;
+    amoretVerifiedCheckpoint={cp,remote};
+    return {contactId:cp.contactId,localScope,conversation:cp.conversation,checkpointRestore:true};
+  }
+  if(payload.scope.amoretLegacyIdentity!==undefined)return null;
   const matches=[];
   const localContacts=syncDb.prepare("SELECT * FROM contacts WHERE kind='person'").all();
   for(const c of payload.tables.contacts){
