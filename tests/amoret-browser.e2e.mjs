@@ -7,8 +7,10 @@ const deps=process.env.AMORET_BROWSER_DEPS;
 const site=process.env.AMORET_SITE;
 const url=process.env.AMORET_URL;
 if(!deps||!url||!['acheron','ashveil'].includes(site))throw Error('Missing test environment');
-const {chromium}=await import(pathToFileURL(join(deps,'node_modules/playwright/index.mjs')).href);
-const browser=await chromium.launch({headless:true});
+const engine=process.env.AMORET_BROWSER||'chromium';
+if(!['chromium','webkit'].includes(engine))throw Error('Unsupported browser engine');
+const engines=await import(pathToFileURL(join(deps,'node_modules/playwright/index.mjs')).href);
+const browser=await engines[engine].launch({headless:true});
 const uid='00000000-0000-4000-8000-000000000001';
 const rows=[];
 const gates=new Map();
@@ -180,7 +182,7 @@ try{
  assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.configuration().paused),true);
  assert.equal(await b.evaluate(()=>window.AmoretTextSyncAuto.status().enabled),false);
  assert.equal(errors.filter(x=>/amoret|sync|sqlite|localforage/i.test(x)).length,0,'sync-related unhandled browser errors');
- console.log('PASS',site,'real Chromium: two independent browser stores, actual site bridges, encrypted HTTP, offline retry, mutation, reload, reply claim and settings panel');
+ console.log('PASS',site,engine+': two independent browser stores, actual site bridges, encrypted HTTP, offline retry, mutation, reload, reply claim and settings panel');
 }finally{
  for(const ctx of contexts)await ctx.close();
  await browser.close();
