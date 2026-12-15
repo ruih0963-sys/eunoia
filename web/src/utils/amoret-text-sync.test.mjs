@@ -193,3 +193,22 @@ test('Persona or contact memo fields sync without changing unrelated settings',a
  assert.deepEqual({...b.db.prepare('SELECT memo,sign FROM contact_desktop WHERE contact_id=1').get()},{memo:'记住约定',sign:'签名'});
  assert.equal(net.rows.length,2);
 });
+
+test('Legacy mapped message keeps original cloud identity through edits from both devices and deletion',async()=>{
+ const a=makeDevice(),b=makeDevice(),net=await network(site);
+ const remote=a.db.prepare('SELECT * FROM chat_messages').all();
+ b.db.prepare('UPDATE chat_messages SET id=99 WHERE id=1').run();
+ b.db.prepare('UPDATE contacts SET created_at=987 WHERE id=1').run();
+ const migrated=createAshveilTextAdapter({db:b.db,contactId:1,canonicalConversation:conversation,isReady:()=>true,flush:async()=>true});
+ await migrated.seedLegacy([{localId:99,remoteId:1}],remote,()=>true);
+ assert.equal(b.db.prepare('SELECT id FROM chat_messages').get().id,99);
+ const ac=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:a.adapter,journal:journal()});
+ const bc=createTextSyncCycle({site,conversation,transport:net.transport(),adapter:migrated,journal:journal()});
+ await ac.enroll();await bc.enroll();
+ await bc.mutate(99,'edit','迁移后修改');await bc.tick();await ac.tick();
+ assert.deepEqual(a.texts(),['迁移后修改']);assert.deepEqual(b.texts(),a.texts());
+ await ac.mutate(1,'favorite',true);await ac.tick();await bc.tick();
+ assert.equal(b.db.prepare('SELECT message_id FROM favorites').get().message_id,99);
+ await ac.mutate(1,'delete',null);await ac.tick();await bc.tick();
+ assert.deepEqual(b.texts(),[]);assert.deepEqual(a.texts(),[]);
+});
