@@ -166,6 +166,37 @@
       return result;
     });
   }
+  let autoEnrolling=false;
+  // Default activation is safe only for a conversation whose identity and
+  // baseline match an authenticated backup. Never auto-enroll an unrelated
+  // local conversation or silently override an explicit pause/disable.
+  async function maybeAutoSync(){
+    const ctl=window.AmoretTextSyncAuto, siteAdapter=window.AmoretFreshRestore;
+    if(autoEnrolling||!ctl?.autoEligible()||!siteAdapter?.matchScope)return {state:'not-eligible'};
+    autoEnrolling=true;
+    try{
+      const snapshot=await lock(async()=>{
+        let c=await config();if(!c?.key||!c.session)return null;
+        c=await refresh(c);
+        const rows=snapshots(await list(c));
+        const row=(c.firstRestore&&rows.find(x=>x.name===c.firstRestore))||rows[0];
+        if(!row)return null;
+        const path=c.session.user.id+'/'+SITE+'/'+row.name;
+        const blob=await unseal(await download(c,path),c.key,path);
+        if(blob.size>100*1024*1024)throw Error('备份过大，无法自动验证同步范围');
+        return {userId:c.session.user.id,payload:JSON.parse((await blob.text()).replace(/^\uFEFF/,''))};
+      });
+      if(!snapshot)return {state:'no-backup'};
+      const selection=await siteAdapter.matchScope(snapshot.payload);
+      if(!selection)return {state:'baseline-not-matched'};
+      if(!ctl.autoEligible())return {state:'not-eligible'};
+      const current=await config();
+      if(current?.session.user.id!==snapshot.userId)return {state:'account-changed'};
+      const ok=await ctl.autoStart({...selection,userId:snapshot.userId});
+      if(ok)notice('已自动开启双设备同步');
+      return {state:ok?'started':'not-eligible'};
+    }finally{autoEnrolling=false;}
+  }
   async function runBackup(manual=false) {
     if(busy || !adapter) return;
     busy=true;
@@ -262,6 +293,7 @@
         const next={session:s,key:await derive(pass.value,s.user.id),device:randomId(),enabled:false,lastSuccess:0,lastAttempt:0,lastError:''};
         await verifyKey(next);await persist(next);pwd.value='';pass.value='';invite.value='';await render();
         try{const r=await firstRestore();if(r.state==='restored'){notice('历史记录已自动恢复');window.AmoretFreshRestore?.afterRestore?.();}else if(r.state==='existing-local-data'||r.state==='local-changed')notice('本机已有数据，已保留原记录，不自动覆盖。');}catch(e){notice('自动恢复未完成：'+readable(e));}
+        try{await maybeAutoSync();}catch(e){notice('自动同步暂未开启：'+readable(e));}
       })));
       return;
     }
@@ -274,7 +306,7 @@
     const syncBox=document.createElement('section');
     syncBox.style.cssText='border-top:1px solid #d7b0c3;margin-top:12px;padding-top:12px';
     const syncTitle=document.createElement('h4');syncTitle.textContent='双设备同步（试验版）';syncBox.append(syncTitle);
-    syncBox.append(paragraph('两端先从同一份备份恢复，再分别开启同步。仅同步开启后的受支持消息，不会自动覆盖历史。回复协调异常时不会自动重复生成。'));
+    syncBox.append(paragraph('登录后会自动检查同一份备份与会话身份，确认匹配时自动开启；不匹配时保留本地记录。暂停或关闭后不会自动开启。'));
     const syncStatus=paragraph('读取同步状态…');syncStatus.setAttribute('role','status');syncBox.append(syncStatus);
     const selection=document.createElement('select');selection.style.cssText='width:100%;padding:8px;margin:6px 0;border:1px solid #d7b0c3;border-radius:8px;background:#fff;color:#352330';
     let selectedReady=SITE==='acheron';
@@ -299,7 +331,7 @@
     const offBtn=button('关闭同步',()=>syncAction(x=>{
       if(confirm('关闭后，本机将恢复独立聊天；未同步内容与回复任务不会被删除。确认关闭？'))x.disable();
     }));
-    syncBox.append(enableBtn,pauseBtn,nowBtn,offBtn,paragraph('支持普通文字、部分字卡和小型内嵌媒体。引用、撤回、收藏、群聊及大文件尚未同步。'));
+    syncBox.append(enableBtn,pauseBtn,nowBtn,offBtn,paragraph('支持普通文字、部分字卡、小型内嵌媒体和部分设置。群聊及大文件尚未同步。'));
     function updateSync(){
       try{
         const x=ctl();if(!x){syncStatus.textContent='同步模块正在加载';enableBtn.disabled=true;return;}
@@ -327,6 +359,7 @@
   function start(build) {
     adapter=build;if(started)return;started=true;
     // Only opt-in users are scheduled. Never navigate, reload, restore or touch chat state.
+    setTimeout(()=>maybeAutoSync().catch(e=>console.warn('[amoret automatic enrollment]',e)),5000);
     setTimeout(()=>runBackup(),30000);
     setInterval(()=>runBackup(),300000);
     window.addEventListener('online',()=>runBackup());
@@ -348,5 +381,5 @@
       return fn({transport,claims,userId:c.session.user.id,site:SITE});
     });
   }
-  window.AmoretBackup={open,start,withSyncTransport,firstRestore};
+  window.AmoretBackup={open,start,withSyncTransport,firstRestore,maybeAutoSync};
 })();
