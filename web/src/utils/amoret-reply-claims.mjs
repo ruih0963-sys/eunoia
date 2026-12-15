@@ -34,8 +34,14 @@ export function createReplyClaims({site,device,request,now=()=>Date.now()}){
   }
   async function background(scope,intervalMs){
     if(!Number.isFinite(intervalMs)||intervalMs<1000)throw Error('Invalid background interval');
-    if(!await owner())return false;
-    return once(await claimKey('background',[scope,Math.floor(now()/intervalMs),intervalMs]));
+    if(!Number.isSafeInteger(intervalMs)||intervalMs>604800000)throw Error('Invalid background interval');
+    const scopeHash=(await claimKey('background',scope)).slice(11);
+    const res=await request('/rest/v1/rpc/amoret_claim_background',{
+      method:'POST',body:{p_site:site,p_scope_hash:scopeHash,p_interval_ms:intervalMs}
+    });
+    const granted=await res.json();
+    if(typeof granted!=='boolean')throw Error('Invalid background claim result');
+    return granted;
   }
   return Object.freeze({owner,once,background});
 }
