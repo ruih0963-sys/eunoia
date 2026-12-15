@@ -23,11 +23,12 @@ jobs:
                   return r.read().decode('utf-8')
           def acheron():
               root='https://ruih0963-sys.github.io/chat/'
-              html=fetch(root+'?release=2df9fd40')
-              assert 'js/core.js?v=20261215-amoret-sync1' in html
-              assert 'js/amoret-backup.js?v=20261215-amoret-sync1' in html
-              assert 'checkpointBaseline' in fetch(root+'js/amoret-sync-checkpoint.mjs?release=2df9fd40')
-              assert 'checkpointRestore' in fetch(root+'js/core.js?v=20261215-amoret-sync1')
+              html=fetch(root+'?release=8213acdf')
+              assert 'js/core.js?v=20261215-amoret-repair2' in html
+              assert 'js/amoret-backup.js?v=20261215-amoret-repair2' in html
+              assert 'checkpointBaseline' in fetch(root+'js/amoret-sync-checkpoint.mjs?release=8213acdf')
+              assert 'repairHistory:!!expected' in fetch(root+'js/core.js?v=20261215-amoret-repair2')
+              assert 'historyRepairV1' in fetch(root+'js/amoret-text-sync.mjs?release=8213acdf')
               print('Acheron: published HTML, versioned core and checkpoint module verified',flush=True)
           def ashveil():
               root='https://ruih0963-sys.github.io/eunoia/'
