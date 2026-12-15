@@ -32,6 +32,12 @@ async function mock(route){
  if(request.method()==='OPTIONS')return route.fulfill({status:200,headers:{...cors,'access-control-allow-headers':request.headers()['access-control-request-headers']||cors['access-control-allow-headers']},body:''});
  if(cloudUnavailable)return reply({message:'simulated offline'},503);
  const body=request.method()==='POST'?request.postDataJSON():null;
+ if(u.pathname==='/rest/v1/amoret_sync_health'){
+  assert.deepEqual(Object.keys(body).sort(),['site','device_hash','scope_hash','state','reason','cursor','sent','received','platform','observed_at'].sort());
+  assert.equal(body.site,site);assert.match(body.device_hash,/^[a-f0-9]{64}$/);
+  if(body.scope_hash!==null)assert.match(body.scope_hash,/^[a-f0-9]{64}$/);
+  return reply([]);
+ }
  if(u.pathname==='/rest/v1/amoret_sync_events'){
   if(body){
    assert.equal(body.site,site);assert.ok(!('user_id' in body));assert.ok(typeof body.envelope==='string');
