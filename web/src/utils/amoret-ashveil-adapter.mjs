@@ -1,6 +1,7 @@
 import {makeTextEvent,verifyTextEvent,safeImage,safeVoice} from './amoret-text-sync.mjs';
+import {verifyMutation} from './amoret-sync-mutations.mjs';
 const SITE='ashveil';
-const WHERE="m.content_type IN ('text','card','image','sticker','voice') AND m.sender IN ('me','contact') AND m.author_member_id IS NULL AND m.quote_id IS NULL AND coalesce(m.quote_text,'')='' AND coalesce(m.quote_image,'')='' AND coalesce(m.recalled,0)=0";
+const WHERE="m.content_type IN ('text','card','image','sticker','voice') AND m.sender IN ('me','contact') AND m.author_member_id IS NULL AND coalesce(m.quote_image,'')='' AND coalesce(m.recalled,0)=0";
 function describe(m){
   const text=String(m.text??'');
   const asset=m.asset_path||'';
@@ -11,7 +12,9 @@ function describe(m){
   else if(m.content_type==='voice'&&safeVoice(asset)&&Number.isFinite(m.duration)&&m.duration>0&&m.duration<=86400){extra={type:'voice',asset,duration:m.duration};}
   else return null;
   if(extra&&text.length>20000)return null;
-  return {text,extra};
+  const qt=String(m.quote_text||'');if(qt.length>4000||/[<>]/.test(qt))return null;
+  const quote=qt?{text:qt,sender:''}:undefined;
+  return {text,extra,quote};
 }
 const key=(conversation,id,time,sender)=>JSON.stringify([conversation,String(id),time,sender]);
 // Numeric SQLite ids are installation-local. Only an explicit restored contact
@@ -36,7 +39,7 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
   )`);
   async function snapshot(){
     check();
-    const rows=db.prepare(`SELECT m.id,m.sender,m.text,m.content_type,m.asset_path,m.duration,m.created_at,s.message_id AS sync_id
+    const rows=db.prepare(`SELECT m.id,m.sender,m.text,m.content_type,m.asset_path,m.duration,m.quote_text,m.created_at,s.message_id AS sync_id
       FROM chat_messages m LEFT JOIN amoret_text_sync_map s ON s.local_id=m.id
       WHERE m.contact_id=? AND ${WHERE} ORDER BY m.id`).all(contactId);
     const result=[];
@@ -44,7 +47,7 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
       const data=describe(m);if(!data)continue;
       const time=m.created_at*1000;
       if(!Number.isSafeInteger(time)||time<0)continue;
-      result.push({localKey:key(conversation,m.id,time,m.sender),remote:!!m.sync_id,
+      result.push({localKey:key(conversation,m.id,time,m.sender),remote:!!m.sync_id,originId:m.sync_id||undefined,
         event:await makeTextEvent({site:SITE,conversation,sender:m.sender,...data,time,sourceId:String(m.id)})});
     }
     check();return result;
@@ -63,19 +66,19 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
         return {localKey:mapped.local_key,inserted:false,id:mapped.local_id};
       }
       // Same historical message on restored devices: use the existing local row.
-      const candidate=db.prepare(`SELECT m.id,m.text,m.content_type,m.asset_path,m.duration FROM chat_messages m
+      const candidate=db.prepare(`SELECT m.id,m.text,m.content_type,m.asset_path,m.duration,m.quote_text FROM chat_messages m
         WHERE m.contact_id=? AND m.id=? AND m.created_at=? AND m.sender=? AND coalesce(m.text,'')=? AND ${WHERE}`)
         .get(contactId,Number(event.sourceId),event.time/1000,event.sender,event.text);
       const desc=candidate&&describe(candidate);
-      const hit=desc&&desc.text===event.text&&JSON.stringify(desc.extra??null)===JSON.stringify(event.extra??null)?candidate:null;
+      const hit=desc&&desc.text===event.text&&JSON.stringify(desc.extra??null)===JSON.stringify(event.extra??null)&&JSON.stringify(desc.quote??null)===JSON.stringify(event.quote??null)?candidate:null;
       let id,inserted=false;
       if(hit)id=hit.id;
       else {
         // Deliberately bypass chat services and reply schedulers.
         const result=db.prepare(`INSERT INTO chat_messages
-          (contact_id,sender,content_type,text,asset_path,duration,created_at,read_receipt,read)
-          VALUES(?,?,?,?,?,?,?,?,?)`)
-          .run(contactId,event.sender,event.extra?.type||'text',event.text,event.extra?.asset??null,event.extra?.duration??null,event.time/1000,event.sender==='me'?'sent':'read',event.sender==='contact'?1:0);
+          (contact_id,sender,content_type,text,asset_path,duration,created_at,read_receipt,read,quote_text)
+          VALUES(?,?,?,?,?,?,?,?,?,?)`)
+          .run(contactId,event.sender,event.extra?.type||'text',event.text,event.extra?.asset??null,event.extra?.duration??null,event.time/1000,event.sender==='me'?'sent':'read',event.sender==='contact'?1:0,event.quote?.text||'');
         id=Number(result.lastInsertRowid);inserted=true;
       }
       const localKey=key(conversation,id,event.time,event.sender);
@@ -87,5 +90,53 @@ export function createAshveilTextAdapter({db,contactId,isReady,flush,onApplied=(
     try{await onApplied(contactId,result.id);}catch(e){console.warn('[amoret sync UI]',e);}
     return result;
   }
-  return Object.freeze({snapshot,apply});
+  async function applyMutation(event){
+    await verifyMutation(SITE,event);
+    if(event.conversation!==conversation)throw Error('Wrong mutation conversation');
+    check();
+    const result=db.transaction(()=>{
+      const mapped=db.prepare('SELECT * FROM amoret_text_sync_map WHERE message_id=?').get(event.target);
+      let m;
+      if(mapped){
+        if(mapped.contact_id!==contactId)throw Error('Cross-contact mutation');
+        m=db.prepare('SELECT * FROM chat_messages WHERE id=? AND contact_id=?').get(mapped.local_id,contactId);
+        if(m&&key(conversation,m.id,m.created_at*1000,m.sender)!==mapped.local_key)throw Error('Stale message mapping');
+      }else if(event.target===event.base.messageId){
+        const b=event.base;
+        const candidate=db.prepare(`SELECT m.* FROM chat_messages m WHERE m.id=? AND m.contact_id=? AND m.created_at=? AND m.sender=? AND coalesce(m.text,'')=? AND ${WHERE}`).get(Number(b.sourceId),contactId,b.time/1000,b.sender,b.text);
+        const d=candidate&&describe(candidate);
+        if(d&&JSON.stringify(d.extra??null)===JSON.stringify(b.extra??null)&&JSON.stringify(d.quote??null)===JSON.stringify(b.quote??null)){
+          const existing=db.prepare('SELECT message_id FROM amoret_text_sync_map WHERE local_id=?').get(candidate.id);
+          if(!existing)m=candidate;
+        }
+      }
+      if(!m)return {missing:true};
+      const k=key(conversation,m.id,m.created_at*1000,m.sender);
+      if(!mapped)db.prepare('INSERT INTO amoret_text_sync_map(message_id,contact_id,local_id,local_key) VALUES(?,?,?,?)').run(event.target,contactId,m.id,k);
+      if(event.op==='delete')db.prepare('DELETE FROM chat_messages WHERE id=? AND contact_id=?').run(m.id,contactId);
+      else if(event.op==='recall')db.prepare("UPDATE chat_messages SET recalled=1,text='',asset_path=NULL,quote_id=NULL,quote_text='',quote_image='' WHERE id=? AND contact_id=?").run(m.id,contactId);
+      else if(event.op==='edit'&&!m.recalled&&['text','card'].includes(m.content_type))db.prepare('UPDATE chat_messages SET text=? WHERE id=? AND contact_id=?').run(event.value,m.id,contactId);
+      else if(event.op==='favorite'){
+        if(event.value){
+          if(!db.prepare("SELECT id FROM favorites WHERE message_id=? AND contact_id=? AND coalesce(fav_by,'me')='me'").get(m.id,contactId))
+            db.prepare("INSERT INTO favorites(message_id,contact_id,sender,content_type,text,asset_path,quote_text,quote_image,created_at,fav_by) VALUES(?,?,?,?,?,?,?,?,?,'me')").run(m.id,contactId,m.sender,m.content_type,m.text,m.asset_path,m.quote_text||'',m.quote_image||'',Math.floor(Date.now()/1000));
+        }else db.prepare("DELETE FROM favorites WHERE message_id=? AND contact_id=? AND coalesce(fav_by,'me')='me'").run(m.id,contactId);
+      }else return {missing:true};
+      return {localKey:k,id:m.id};
+    })();
+    if(!await flush())throw Error('Local SQLite flush failed');
+    if(result.id!=null)try{await onApplied(contactId,result.id,event.op);}catch(e){console.warn('[amoret mutation UI]',e);}
+    return result;
+  }
+  async function snapshotCards(){
+    check();return [...new Set(db.prepare("SELECT content FROM cards WHERE scope='contact' AND owner_contact_id=? AND category='main' AND group_id IS NULL AND coalesce(asset_path,'')='' AND coalesce(blocked,0)=0").all(contactId).map(r=>r.content).filter(t=>typeof t==='string'&&t.trim()&&t.length<=20000&&!/[<>]/.test(t)))];
+  }
+  async function applyCard(text){
+    check();db.transaction(()=>{
+      if(!db.prepare("SELECT id FROM cards WHERE scope='contact' AND owner_contact_id=? AND category='main' AND content=? AND coalesce(asset_path,'')=''").get(contactId,text))
+        db.prepare("INSERT INTO cards(category,scope,owner_contact_id,content,weight,created_at) VALUES('main','contact',?,?,1,?)").run(contactId,text,Math.floor(Date.now()/1000));
+    })();
+    if(!await flush())throw Error('Local card flush failed');
+  }
+  return Object.freeze({snapshot,apply,applyMutation,snapshotCards,applyCard});
 }
