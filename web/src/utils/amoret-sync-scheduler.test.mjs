@@ -31,8 +31,14 @@ test('scheduler ignores stale completion after stop and restart',async()=>{
  assert.deepEqual(seen,['old','new']);assert.deepEqual(s.status().result,{new:true});s.stop();
 });
 function fakeClaims(){
- const rows=new Map();let lost=false;
+ const rows=new Map(),gates=new Map();let lost=false,serverTime=60000;
  const request=async(url,options={})=>{
+  if(url==='/rest/v1/rpc/amoret_claim_background'){
+   const {p_site,p_scope_hash,p_interval_ms}=options.body,k=p_site+'/'+p_scope_hash;
+   const old=gates.get(k),granted=!old||serverTime-old.at>=Math.max(old.interval,p_interval_ms);
+   if(granted)gates.set(k,{at:serverTime,interval:p_interval_ms});
+   return {json:async()=>granted};
+  }
   const p=new URL(url,'https://example.invalid').searchParams;
   if(options.method==='POST'){
    const r=options.body,k=r.site+'/'+r.claim_key;
@@ -44,7 +50,7 @@ function fakeClaims(){
   const k=p.get('site').slice(3)+'/'+p.get('claim_key').slice(3);
   return {json:async()=>rows.has(k)?[{token:rows.get(k)}]:[]};
  };
- return {request,lose:()=>{lost=true;},rows};
+ return {request,advance:ms=>{serverTime+=ms;},lose:()=>{lost=true;},rows};
 }
 test('two devices: exactly one successful reply claim, independent replies and sites',async()=>{
  const n=fakeClaims();const a=createReplyClaims({site:'acheron',device:'1'.repeat(32),request:n.request});
@@ -55,15 +61,15 @@ test('two devices: exactly one successful reply claim, independent replies and s
  assert.equal(result.filter(Boolean).length,1);assert.equal(await a.once(key),false);
  assert.equal(await ash.once(key),true);assert.equal(await b.once(await claimKey('reply',['session','another'])),true);
 });
-test('one fixed background owner; same slot cannot repeat; lost reply claim is never reissued',async()=>{
+test('background owner can change after server-clock cooldown; lost reply claim is never reissued',async()=>{
  const n=fakeClaims();let now=60000;
  const a=createReplyClaims({site:'acheron',device:'1'.repeat(32),request:n.request,now:()=>now});
  const b=createReplyClaims({site:'acheron',device:'2'.repeat(32),request:n.request,now:()=>now});
- assert.equal(await a.owner(),true);assert.equal(await b.owner(),false);
  assert.equal(await a.background(['session'],60000),true);
  assert.equal(await a.background(['session'],60000),false);
- now+=60000;assert.equal(await b.background(['session'],60000),false);
- assert.equal(await a.background(['session'],60000),true);
+ assert.equal(await b.background(['session'],60000),false);
+ n.advance(60000);assert.equal(await b.background(['session'],60000),true);
+ assert.equal(await a.background(['session'],60000),false);
  const key=await claimKey('reply',['uncertain']);n.lose();
  await assert.rejects(a.once(key),/lost response/);
  assert.equal(await b.once(key),false);
@@ -94,4 +100,14 @@ test('controller: explicit enrollment, saved resume, pause and changed scope',as
  const another=createPilotController(opts);another.resume();assert.equal(another.status().enabled,false);
  await another.start();await settle();another.disable();
  assert.equal(another.managed(),false);assert.equal(another.status().enabled,false);
+});
+
+test('default activation respects disabled and paused choices',async()=>{
+ const data=new Map(),storage={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
+ const opts={site:'acheron',prepare:async()=>({userId:'u',conversation:'c'}),run:async()=>({}),access:async()=>{},isCurrent:()=>true,storage,online:()=>true,events:new EventTarget(),documentRef:new EventTarget()};
+ const c=createPilotController(opts);
+ assert.equal(await c.autoStart(),true);await settle();c.pause();
+ assert.equal(await c.autoStart(),false);assert.equal(c.status().enabled,false);
+ await c.start();await settle();c.disable();
+ assert.equal(await c.autoStart(),false);assert.equal(c.autoEligible(),false);
 });
