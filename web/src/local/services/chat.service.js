@@ -357,6 +357,13 @@ function sendUserMessage(dbRef, contactId, text, quoteId = null) {
   const msg = d.prepare('SELECT * FROM chat_messages WHERE id = ?').get(info.lastInsertRowid);
 
   scheduleReply(d, contactId, msg.id);
+  // Wake the sync cycle on the real send path, independent of delayed replies.
+  try{
+    const ctl=typeof window!=='undefined'?window.AmoretTextSyncAuto:null;
+    const c=ctl?.configuration();
+    if(c&&!c.paused&&Number(c.contactId)===Number(contactId))queueMicrotask(()=>ctl.syncNow());
+  }catch(e){console.warn('[amoret message wake]',e);}
+
   return msg;
 }
 
