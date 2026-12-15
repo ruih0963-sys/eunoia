@@ -30,3 +30,13 @@ test('legacy ID remapping verifies exact content, one-to-one identity and quote 
  assert.equal(matchAshveilLegacy(lc,rc,local,remote).conversation,JSON.stringify([1,200,'person']));
  assert.equal(matchAshveilLegacy({...lc,avatar:'other'},rc,local,remote),null);
 });
+
+import {mapAshveilOverlap} from './amoret-auto-enroll.mjs';
+test('partial remapped history retains each device-only row, refuses ambiguous matching',()=>{
+ const a={id:1,created_at:1,sender:'me',content_type:'text',text:'common1'},b={id:2,created_at:2,sender:'contact',content_type:'text',text:'common2'};
+ const local=[{...a,id:11},{...b,id:12},{...b,id:13,text:'local',created_at:3}];
+ const remote=[a,b,{...b,id:3,text:'remote',created_at:4}];
+ assert.deepEqual(mapAshveilOverlap(local,remote),[{localId:11,remoteId:1},{localId:12,remoteId:2}]);
+ assert.equal(mapAshveilOverlap(local,[a]),null);
+ assert.equal(mapAshveilOverlap([...local,{...local[0],id:14}],remote),null);
+});
